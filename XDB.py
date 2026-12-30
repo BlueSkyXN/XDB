@@ -751,10 +751,18 @@ def get_csv_info(csv_path, csv_props=None, *, chunk_size=None):
 
             windows = []
             offset, start_line, estimated_rows = f.tell(), 0, 0
+            header_lines = reader.line_num if has_header else 0
             records = csv.reader(iter(f.readline, ''), delimiter=sep, quotechar=quotechar)
             for row in records:
                 if _blank_csv_record(row):
                     continue
+                # 在连接数据库前检查整份输入，防止分片首行的多余字段被当作索引。
+                if len(row) > len(raw_headers):
+                    prefix = f"处理块 {estimated_rows // chunk_size} 失败: " if chunk_size else ""
+                    raise ValueError(
+                        f"{prefix}CSV 第 {header_lines + records.line_num} 行有 {len(row)} 个字段，"
+                        f"预期最多 {len(raw_headers)} 个。请检查分隔符和引号。"
+                    )
                 estimated_rows += 1
                 if chunk_size and estimated_rows % chunk_size == 0:
                     windows.append((offset, records.line_num - start_line))
@@ -1009,9 +1017,8 @@ def process_chunk(args):
                 names=range(len(headers)),
                 engine='python'  # 使用python引擎以处理复杂CSV
             )
-            # 首行比表头宽时 pandas 会将前几列用作索引，先还原源列顺序。
-            if not isinstance(df_chunk.index, pd.RangeIndex):
-                df_chunk = df_chunk.reset_index()
+            if not isinstance(df_chunk.index, pd.RangeIndex) or len(df_chunk.columns) > len(headers):
+                raise ValueError("CSV 记录的字段数超过预期，请检查分隔符和引号。")
 
         # 移除完全为空的行
         df_chunk = df_chunk.dropna(how='all')

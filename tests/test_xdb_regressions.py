@@ -172,6 +172,41 @@ class XDBRegressionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [(0, "seed")])
 
+    def test_csv_extra_fields_never_replace_or_partially_append_to_existing_table(self):
+        cases = (
+            ("append", 2, True, "001,first\n002,second\n003,third,extra\n"),
+            ("overwrite", 3, True, "001,first\n002,second\n003,third,extra\n"),
+            ("overwrite", 1, True, "003,third,extra\n001,first\n"),
+            ("overwrite", 2, False, "001,first\n002,second\n003,third,extra\n"),
+        )
+        for mode, size, header, rows in cases:
+            with self.subTest(mode=mode, size=size, header=header), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.csv"
+                db_path = Path(tmp) / "dest.db"
+                source.write_text(("code,label\n" if header else "") + rows, encoding="utf-8")
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.executescript("CREATE TABLE dest(code TEXT UNIQUE, label TEXT);"
+                                       "INSERT INTO dest VALUES('003', 'original');")
+                options = [] if header else ["--csv-no-header"]
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    import_chunks(source, db_path, "--mode", mode, *options, chunk_size=size)
+                self.assertIn("3 个字段", failure.exception.stdout)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [("003", "original")])
+
+    def test_csv_extra_fields_check_allows_quoted_delimiters_and_short_records(self):
+        for size in (2, 3):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.csv"
+                db_path = Path(tmp) / "dest.db"
+                source.write_text('code,label\n001,first\n002,second\n003,"third,extra"\n004\n', encoding="utf-8")
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute("CREATE TABLE dest(code TEXT UNIQUE, label TEXT)")
+                import_chunks(source, db_path, "--mode", "append", chunk_size=size)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    rows = conn.execute("SELECT * FROM dest ORDER BY rowid").fetchall()
+                self.assertEqual(rows, [("001", "first"), ("002", "second"), ("003", "third,extra"), ("004", None)])
+
     def test_numeric_chunks_preserve_integer_values_and_order(self):
         for suffix, options in (("csv", ()), ("xlsx", ("--mapping", "Sheet1:amount=amount,seq=seq"))):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
