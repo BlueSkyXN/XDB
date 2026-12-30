@@ -268,6 +268,47 @@ class XDBRegressionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT seq FROM dest").fetchall(), [(3,)])
 
+    def test_sqlite_padded_integer_conflict_rolls_back_across_chunks(self):
+        for suffix in ("csv", "xlsx"):
+            for size in (1, 2, 99):
+                with self.subTest(suffix=suffix, size=size), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / f"source.{suffix}"
+                    db_path = Path(tmp) / "dest.db"
+                    write_rows(source, [
+                        ["label", "original"], ["first", "17"], ["second", "18"],
+                        ["gap", None], ["last", "000000000000000123"],
+                    ])
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        conn.executescript("CREATE TABLE dest(code INTEGER UNIQUE, label TEXT);"
+                                           "INSERT INTO dest VALUES(123, 'seed');")
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        import_chunks(source, db_path, "--mode", "append", "--mapping",
+                                      "Sheet1:original=code,label=label", chunk_size=size)
+                    self.assertIn("UNIQUE constraint failed: dest.code", failure.exception.stdout)
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [(123, "seed")])
+
+    def test_sqlite_integer_target_keeps_padded_integers_beside_decimals(self):
+        for suffix in ("csv", "xlsx"):
+            for size in (1, 99):
+                with self.subTest(suffix=suffix, size=size), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / f"source.{suffix}"
+                    db_path = Path(tmp) / "dest.db"
+                    write_rows(source, [
+                        ["code"], ["000000000000000123"], ["3.25"], ["009007199254740993"],
+                        ["-2.5e-3"], ["-000000000000000123"], ["1.25e2"],
+                    ])
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        conn.executescript("CREATE TABLE dest(code INTEGER UNIQUE); INSERT INTO dest VALUES(120);")
+                    import_chunks(source, db_path, "--mode", "append", chunk_size=size)
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        rows = conn.execute("SELECT code, typeof(code) FROM dest ORDER BY rowid").fetchall()
+                    self.assertEqual(rows, [
+                        (120, "integer"), (123, "integer"), (3.25, "real"),
+                        (9007199254740993, "integer"), (-0.0025, "real"),
+                        (-123, "integer"), (125, "integer"),
+                    ])
+
     def test_sqlite_integer_target_keeps_large_integers_in_a_mixed_column(self):
         for suffix in ("csv", "xlsx"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:

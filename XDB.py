@@ -827,21 +827,31 @@ def _read_preserving_large_integers(reader, file_path, *, db_type='sqlite', targ
     frame = reader(file_path, dtype=text_columns or None, **options)
     at_risk = {}
     for name, column in frame.items():
-        if pd.api.types.is_float_dtype(column) and (column.hasnans or 'INT' in target_types.get(name, '')):
-            magnitude = column.abs()
-            if ((magnitude >= 2**53) & (magnitude < math.inf)).any():
-                at_risk[name] = str
+        integer_target = 'INT' in target_types.get(name, '')
+        if not pd.api.types.is_float_dtype(column) or not (column.hasnans or integer_target):
+            continue
+        magnitude = column.abs()
+        finite = magnitude < math.inf
+        large = ((magnitude >= 2**53) & finite).any()
+        # 长串前导零也会使整数在首次浮点解析时失真，结果可能远小于 2**53。
+        if large or (integer_target and (finite & column.eq(column.round())).any()):
+            at_risk[name] = large
 
     if at_risk:
-        original = reader(file_path, dtype={**text_columns, **at_risk}, **options)
-        for name in at_risk:
+        original = reader(file_path, dtype={**text_columns, **dict.fromkeys(at_risk, str)}, **options)
+        for name, large in at_risk.items():
             # 只有原始非空值都是整数时才替换，保留小数和科学计数法的正常推断。
-            if all(is_integer_value(value) for value in original[name].dropna()):
+            if large and all(is_integer_value(value) for value in original[name].dropna()):
                 frame[name] = original[name]
             elif 'INT' in target_types.get(name, ''):
-                # 混合列只恢复超出精确浮点范围的整数字面量，SQLite 按 INTEGER 亲和性写入。
-                exact = original[name].map(lambda value: is_integer_value(value) and abs(int(value)) >= 2**53)
-                frame[name] = frame[name].astype(object).where(~exact, original[name])
+                # 只恢复有精度风险或数值已改变的整数字面量，不改同列的小数和指数。
+                restore = [
+                    is_integer_value(raw) and (abs(int(raw)) >= 2**53 or int(raw) != parsed)
+                    for raw, parsed in zip(original[name], frame[name])
+                ]
+                if any(restore):
+                    frame[name] = frame[name].astype(object)
+                    frame.loc[restore, name] = original.loc[restore, name]
     return frame
 
 def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None, *, db_type='sqlite'):
