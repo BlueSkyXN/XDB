@@ -1182,8 +1182,11 @@ class SQLiteDatabase(Database):
             self.conn.execute('PRAGMA temp_store = MEMORY')
 
             # 动态设置内存映射大小（更安全的限制）
+            available_memory_text = "未知"
             try:
                 available_memory = psutil.virtual_memory().available
+                if available_memory is not None:
+                    available_memory_text = f"{available_memory / (1024**3):.1f} GB"
                 if available_memory is None or available_memory <= 0:
                     self.logger.warning("无法获取可用内存信息，使用默认内存映射大小")
                     mmap_size = 268435456  # 256MB 默认值
@@ -1200,7 +1203,7 @@ class SQLiteDatabase(Database):
                 self.conn.execute(f'PRAGMA mmap_size = {mmap_size}')
 
             self.logger.info(f"已连接到SQLite数据库: {self.db_path}")
-            self.logger.info(f"已设置内存映射大小: {mmap_size / (1024**3):.1f} GB (可用内存: {available_memory / (1024**3):.1f} GB)")
+            self.logger.info(f"已设置内存映射大小: {mmap_size / (1024**3):.1f} GB (可用内存: {available_memory_text})")
 
             return self.conn
         except Exception as e:

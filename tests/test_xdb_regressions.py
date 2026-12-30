@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from openpyxl import Workbook
 
@@ -31,6 +32,31 @@ def run_xdb(*args):
 
 
 class XDBRegressionTests(unittest.TestCase):
+    def test_sqlite_memory_probe_preserves_mmap_limits_and_fallback(self):
+        XDB = import_xdb()
+        cases = [
+            (None, 256 << 20),
+            (OSError("memory stats unavailable"), 256 << 20),
+            (0, 256 << 20),
+            (256 << 20, 64 << 20),
+            (1 << 30, 107374182),
+            (4 << 30, 256 << 20),
+        ]
+        for available, expected in cases:
+            with self.subTest(available=available), tempfile.TemporaryDirectory() as tmp:
+                db = XDB.SQLiteDatabase(str(Path(tmp) / "probe.db"))
+                with patch.object(XDB.psutil, "virtual_memory") as probe:
+                    if isinstance(available, Exception):
+                        probe.side_effect = available
+                    else:
+                        probe.return_value.available = available
+                    try:
+                        conn = db.connect()
+                        self.assertEqual(conn.execute("PRAGMA mmap_size").fetchone(), (expected,))
+                        self.assertEqual(conn.execute("SELECT 1").fetchone(), (1,))
+                    finally:
+                        db.disconnect()
+
     def test_sqlite_mapping_preserves_all_rows_across_chunks(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
