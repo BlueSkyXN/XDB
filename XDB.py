@@ -793,14 +793,14 @@ def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
         stream.seek(offset)
         return pd.read_csv(_CSVLines(stream, line_count), **options)
 
+def _is_sqlite_text_type(kind):
+    return 'INT' not in kind and any(token in kind for token in ('CHAR', 'CLOB', 'TEXT'))
+
 def _read_preserving_large_integers(reader, file_path, *, target_types=None, **options):
     """含空值或小数的整数列可能先被 pandas 转成浮点数，超过 2**53 后需要回查原值。"""
     target_types = target_types or {}
     # SQLite 文本列按源单元格读取，避免某一块只有数字时丢失前导零或把缺失标记当作正文。
-    text_columns = {
-        name: object for name, kind in target_types.items()
-        if 'INT' not in kind and any(token in kind for token in ('CHAR', 'CLOB', 'TEXT'))
-    }
+    text_columns = {name: object for name, kind in target_types.items() if _is_sqlite_text_type(kind)}
     frame = reader(file_path, dtype=text_columns or None, **options)
     at_risk = {}
     for name, column in frame.items():
@@ -986,6 +986,14 @@ def process_chunk(args):
                                             df_chunk.iloc[r, c] = cell_value
                             except Exception as e:
                                 worker_logger.warning(f"合并单元格处理失败，区域({chunk_min_row},{df_min_col})-({chunk_max_row},{df_max_col}): {e}")
+
+            # 在字段转换和清理前保留整数原值，避免 pandas 把同列空值和整数合并成浮点数。
+            # 布尔值也是 int 的子类，沿用原有的布尔写入规则。
+            for i, kind in (target_types or {}).items():
+                if i in df_chunk and _is_sqlite_text_type(kind):
+                    integers = df_chunk[i].map(lambda value: type(value) is int)
+                    if integers.any():
+                        df_chunk.loc[integers, i] = df_chunk.loc[integers, i].astype(str)
         else:  # CSV文件处理
             # 只解析本块的完整记录，让 pandas 在类型推断前跳过物理空行。
             df_chunk = _read_preserving_large_integers(

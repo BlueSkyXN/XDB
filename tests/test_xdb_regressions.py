@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
@@ -301,6 +302,61 @@ class XDBRegressionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as conn:
                 rows = conn.execute("SELECT tag, number, typeof(number) FROM dest ORDER BY rowid").fetchall()
             self.assertEqual(rows, [("000123", 10, "integer"), (None, 11, "integer"), ("000124", 12, "integer")])
+
+    def test_excel_numeric_cells_preserve_text_unique_constraints_across_gaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.xlsx"
+            db_path = Path(tmp) / "dest.db"
+            write_rows(source, [["tag", "code"], ["a", 9007199254740994], ["b", None], ["c", 9007199254740996]])
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript("CREATE TABLE dest(tag TEXT, code TEXT UNIQUE);"
+                                   "INSERT INTO dest VALUES('seed', '9007199254740994');")
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                import_chunks(source, db_path, "--mode", "append", chunk_size=99)
+            self.assertIn("UNIQUE constraint failed: dest.code", failure.exception.stdout)
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [("seed", "9007199254740994")])
+
+    def test_excel_numeric_cells_preserve_text_without_reformatting_literals(self):
+        for size in (1, 99):
+            with self.subTest(chunk_size=size), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.xlsx"
+                db_path = Path(tmp) / "dest.db"
+                write_rows(source, [
+                    ["tag", "code", "literal", "amount", "day", "flag"],
+                    ["a", 9007199254740994, "000120.0", 3.25, date(2026, 1, 5), True],
+                    ["b", None, None, None, None, None],
+                    ["c", 123, "000124", -2.5, date(2026, 1, 8), False],
+                ])
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute("CREATE TABLE dest(tag TEXT, code TEXT, literal TEXT, amount TEXT, day TEXT, flag TEXT)")
+                import_chunks(source, db_path, "--mode", "append", "--column-transform",
+                              "Sheet1:day:date_format:%Y/%m/%d", chunk_size=size)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    rows = conn.execute("SELECT * FROM dest ORDER BY rowid").fetchall()
+                self.assertEqual(rows, [
+                    ("a", "9007199254740994", "000120.0", "3.25", "2026/01/05", "1"),
+                    ("b", None, None, None, None, None),
+                    ("c", "123", "000124", "-2.5", "2026/01/08", "0"),
+                ])
+
+    def test_excel_numeric_cells_keep_dates_and_nulls_on_row_fallback(self):
+        XDB = import_xdb()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.xlsx"
+            headers = ["tag", "code", "day"]
+            write_rows(source, [headers, ["a", 2**63, date(2026, 1, 5)], ["b", None, None]])
+            args = (0, str(source), "Sheet1", 1, 99, headers, [], "excel", None,
+                    {"tag": "prefix:T-", "day": "date_format:%Y/%m/%d"}, {i: "TEXT" for i in range(3)})
+            with patch.object(XDB.pd.DataFrame, "select_dtypes", side_effect=RuntimeError("fallback")):
+                _, rows, error = XDB.process_chunk(args)
+            self.assertIsNone(error)
+            with closing(sqlite3.connect(":memory:")) as conn:
+                conn.execute("CREATE TABLE dest(tag TEXT, code TEXT, day TEXT)")
+                conn.executemany("INSERT INTO dest VALUES(?, ?, ?)", rows)
+                self.assertEqual(conn.execute("SELECT * FROM dest ORDER BY rowid").fetchall(), [
+                    ("T-a", "9223372036854775808", "2026/01/05"), ("T-b", None, None),
+                ])
 
     def test_missing_values_do_not_distort_types_or_become_transformed_text(self):
         for suffix in ("csv", "xlsx"):
