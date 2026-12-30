@@ -767,6 +767,24 @@ def get_csv_info(csv_path, csv_props=None):
         logger.error(f"获取CSV信息出错: {str(e)}")
         raise
 
+def _read_preserving_large_integers(reader, file_path, **options):
+    """含空值的整数列可能先被 pandas 转成浮点数，超过 2**53 后无法从浮点数恢复原值。"""
+    frame = reader(file_path, **options)
+    at_risk = {}
+    for name, column in frame.items():
+        if pd.api.types.is_float_dtype(column) and column.hasnans:
+            magnitude = column.abs()
+            if ((magnitude >= 2**53) & (magnitude < math.inf)).any():
+                at_risk[name] = str
+
+    if at_risk:
+        original = reader(file_path, dtype=at_risk, **options)
+        for name in at_risk:
+            # 只有原始非空值都是整数时才替换，保留小数和科学计数法的正常推断。
+            if all(is_integer_value(value) for value in original[name].dropna()):
+                frame[name] = original[name]
+    return frame
+
 def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None):
     """获取样本数据用于类型检测，支持Excel和CSV"""
     logger = logging.getLogger(__name__)
@@ -778,23 +796,19 @@ def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None,
 
         if file_type == 'excel':
             # Excel处理逻辑
-            df_sample = pd.read_excel(
-                file_path,
-                sheet_name=sheet_name,
+            df_sample = _read_preserving_large_integers(
+                pd.read_excel, file_path,
+                sheet_name=0 if sheet_name is None else sheet_name,
                 nrows=sample_size + 1  # 读取部分数据
             )
-            # 确保返回的是DataFrame而不是字典
-            if isinstance(df_sample, dict):
-                # 如果返回字典，取第一个工作表
-                df_sample = list(df_sample.values())[0]
         else:  # CSV文件
             # 如果未提供CSV属性，则进行检测
             if csv_props is None:
                 csv_props = detect_csv_properties(file_path)
 
             # 使用pandas读取CSV
-            df_sample = pd.read_csv(
-                file_path,
+            df_sample = _read_preserving_large_integers(
+                pd.read_csv, file_path,
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],
@@ -895,8 +909,8 @@ def process_chunk(args):
     try:
         if file_type == 'excel':
             # Excel文件处理
-            df_chunk = pd.read_excel(
-                file_path,
+            df_chunk = _read_preserving_large_integers(
+                pd.read_excel, file_path,
                 sheet_name=sheet_name,
                 skiprows=skiprows,
                 nrows=nrows,
@@ -937,8 +951,8 @@ def process_chunk(args):
                                 worker_logger.warning(f"合并单元格处理失败，区域({chunk_min_row},{df_min_col})-({chunk_max_row},{df_max_col}): {e}")
         else:  # CSV文件处理
             # 先按记录切块，再统一移除空行，避免跨过空行读到下一个块的数据。
-            df_chunk = pd.read_csv(
-                file_path,
+            df_chunk = _read_preserving_large_integers(
+                pd.read_csv, file_path,
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],

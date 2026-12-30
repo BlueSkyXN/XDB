@@ -130,6 +130,28 @@ class XDBRegressionTests(unittest.TestCase):
                     (5, "integer", 50.0),
                 ])
 
+    def test_numeric_chunks_keep_large_integers_exact_when_the_column_has_gaps(self):
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                db_path = Path(tmp) / "dest.db"
+                write_rows(source, [
+                    ["seq", "code", "amount"],
+                    [1, "9007199254740993", "1e20"],
+                    [2, None, None],
+                    [3, "-9007199254740995", "-2.5E-2"],
+                    [4, None, None],
+                ])
+                import_chunks(source, db_path)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    rows = conn.execute("SELECT code, typeof(code), amount FROM dest ORDER BY id").fetchall()
+                self.assertEqual(rows, [
+                    (9007199254740993, "integer", 1e20),
+                    (None, "null", None),
+                    (-9007199254740995, "integer", -0.025),
+                    (None, "null", None),
+                ])
+
     def test_numeric_chunks_roll_back_on_existing_integer_conflict(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.csv"
