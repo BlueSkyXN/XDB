@@ -1089,17 +1089,21 @@ def process_chunk(args):
             # 处理NaN值 - 使用pandas的优化方法
             df_chunk = df_chunk.where(pd.notnull(df_chunk), None)
 
-            # 时间戳和超出有符号 64 位范围的整数按文本写入
+            # 格式化时间戳，SQLite 还需处理超出有符号 64 位范围的整数。
             for col in df_chunk.columns:
-                if df_chunk[col].dtype.name == 'uint64':
+                if db_type == 'sqlite' and df_chunk[col].dtype.name == 'uint64':
                     df_chunk[col] = df_chunk[col].map(lambda x: x if is_integer_value(x) else str(x))
                 elif df_chunk[col].dtype.name.startswith('datetime'):
                     df_chunk[col] = df_chunk[col].dt.strftime('%Y-%m-%d %H:%M:%S')
                 elif any(isinstance(val, pd.Timestamp) for val in df_chunk[col].dropna().iloc[:5] if val is not None):
                     df_chunk[col] = df_chunk[col].apply(lambda x: x.strftime('%Y-%m-%d %H:%M:%S') if isinstance(x, pd.Timestamp) else x)
 
-            # 按列保留原生标量，避免整块转成浮点数或让 SQLite 把 NumPy 整数当作二进制。
-            processed_data = list(df_chunk.itertuples(index=False, name=None))
+            if db_type == 'sqlite':
+                # 按列保留原生标量，避免整块转成浮点数或让 SQLite 把 NumPy 整数当作二进制。
+                processed_data = list(df_chunk.itertuples(index=False, name=None))
+            else:
+                # PyMySQL 按标量类型选择编码器，沿用原来的整块取值方式。
+                processed_data = [tuple(row) for row in df_chunk.values]
 
             # 显式清理DataFrame内存
             del df_chunk
@@ -1110,7 +1114,8 @@ def process_chunk(args):
             # 回退到原始方法以确保兼容性
             worker_logger.warning(f"向量化处理失败，回退到行级处理: {e}")
             processed_data = []
-            for row in df_chunk.itertuples(index=False, name=None):
+            rows = df_chunk.itertuples(index=False, name=None) if db_type == 'sqlite' else df_chunk.values.tolist()
+            for row in rows:
                 processed_row = []
                 for i in range(len(headers)):
                     cell_value = row[i] if i < len(row) else None

@@ -656,6 +656,21 @@ class XDBRegressionTests(unittest.TestCase):
                     self.assertIn("`qty` INT", ddl)
                     self.assertIn(f"`token` {expected}", ddl)
                     self.assertEqual(params, rows)
+                    qty_type = "float64" if expected == "DOUBLE" else "int"
+                    self.assertEqual([type(qty).__name__ for qty, _ in params], [qty_type] * len(rows))
+
+    def test_mysql_keeps_numeric_parameter_types_with_adjacent_decimals(self):
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                write_rows(source, [["qty", "amount"], [13, 1.25], [15, 2.5]])
+                ddl, params = self.capture_mysql_import(source, chunk_size=99)
+                self.assertIn("`qty` INT", ddl)
+                self.assertIn("`amount` DOUBLE", ddl)
+                self.assertEqual(params, [(13.0, 1.25), (15.0, 2.5)])
+                # 数值相等时也要检查传给驱动的类型，PyMySQL 按具体类型选择编码器。
+                types = [tuple(type(value).__name__ for value in row) for row in params]
+                self.assertEqual(types, [("float64", "float64")] * 2)
 
     def test_mysql_keeps_double_for_large_integers_with_gaps(self):
         for suffix in ("csv", "xlsx"):
