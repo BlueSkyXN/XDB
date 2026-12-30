@@ -48,6 +48,9 @@ except ImportError:
 from contextlib import contextmanager
 from abc import ABC, abstractmethod
 import csv
+import codecs
+from io import TextIOBase
+from itertools import islice
 import chardet
 import math
 
@@ -690,7 +693,11 @@ def get_excel_info(excel_path, sheet_name=None):
         logger.error(f"获取Excel信息出错: {str(e)}")
         raise
 
-def get_csv_info(csv_path, csv_props=None):
+def _blank_csv_record(row):
+    # 与 pandas 的空行规则一致，含分隔符的空字段仍属于一条记录。
+    return not row or (len(row) == 1 and not row[0].strip())
+
+def get_csv_info(csv_path, csv_props=None, *, chunk_size=None):
     """获取CSV文件的基本信息"""
     logger = logging.getLogger(__name__)
 
@@ -700,35 +707,30 @@ def get_csv_info(csv_path, csv_props=None):
             csv_props = detect_csv_properties(csv_path)
 
         encoding = csv_props['encoding']
+        if codecs.lookup(encoding).name == 'utf-8':
+            encoding = 'utf-8-sig'
+            csv_props = {**csv_props, 'encoding': encoding}
         sep = csv_props['sep']
         quotechar = csv_props['quotechar']
         has_header = csv_props['has_header']
 
-        # 获取表头和行数估计
-        with open(csv_path, 'r', encoding=encoding, errors='replace') as f:
-            # 使用csv模块读取表头
+        # 用 readline 迭代使 tell() 可用，按完整 CSV 记录确定分片起点。
+        with open(csv_path, 'r', encoding=encoding, newline='') as f:
             reader = csv.reader(
-                f,
+                iter(f.readline, ''),
                 delimiter=sep,
                 quotechar=quotechar,
                 doublequote=True,
                 skipinitialspace=True
             )
+            first_row = next((row for row in reader if not _blank_csv_record(row)), None)
+            if first_row is None:
+                raise ValueError("CSV 文件为空，请检查表头和数据行")
             if has_header:
-                try:
-                    raw_headers = next(reader)
-                except StopIteration:
-                    # 如果文件为空，提供一个默认表头
-                    raw_headers = ["Column_1"]
+                raw_headers = first_row
             else:
-                # 读取第一行数据以获取列数
-                try:
-                    first_row = next(reader)
-                    # 生成默认列名
-                    raw_headers = [f"Column_{i+1}" for i in range(len(first_row))]
-                except StopIteration:
-                    # 如果文件为空，提供一个默认表头
-                    raw_headers = ["Column_1"]
+                raw_headers = [f"Column_{i+1}" for i in range(len(first_row))]
+                f.seek(0)
 
             # 清理表头（SQL安全版）
             cleaned_header = []
@@ -747,12 +749,18 @@ def get_csv_info(csv_path, csv_props=None):
                     counter += 1
                 cleaned_header.append(col)
 
-            # 分片边界按 CSV 记录计算。带引号的换行属于同一条记录，行宽估算会漏掉文件尾部。
-            f.seek(0)
-            records = csv.reader(f, delimiter=sep, quotechar=quotechar)
-            if has_header:
-                next(records, None)
-            estimated_rows = sum(1 for _ in records)
+            windows = []
+            offset, start_line, estimated_rows = f.tell(), 0, 0
+            records = csv.reader(iter(f.readline, ''), delimiter=sep, quotechar=quotechar)
+            for row in records:
+                if _blank_csv_record(row):
+                    continue
+                estimated_rows += 1
+                if chunk_size and estimated_rows % chunk_size == 0:
+                    windows.append((offset, records.line_num - start_line))
+                    offset, start_line = f.tell(), records.line_num
+            if chunk_size and estimated_rows % chunk_size:
+                windows.append((offset, records.line_num - start_line))
 
         # 包装返回结果，模拟Excel信息格式
         return {
@@ -761,11 +769,29 @@ def get_csv_info(csv_path, csv_props=None):
             'headers': cleaned_header,
             'raw_headers': raw_headers,
             'estimated_rows': estimated_rows,
+            'chunk_windows': windows,
             'csv_props': csv_props  # 额外返回CSV特有属性
         }
     except Exception as e:
         logger.error(f"获取CSV信息出错: {str(e)}")
         raise
+
+class _CSVLines(TextIOBase):
+    """将文件迭代范围限制在完整记录对应的物理行内，不缓存整块原文。"""
+
+    def __init__(self, stream, count):
+        self.lines = islice(stream, count)
+
+    def readline(self, size=-1):
+        return next(self.lines, '')
+
+def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
+    if window is None:
+        return pd.read_csv(file_path, skiprows=skiprows, nrows=nrows, **options)
+    offset, line_count = window
+    with open(file_path, encoding=options['encoding'], newline='') as stream:
+        stream.seek(offset)
+        return pd.read_csv(_CSVLines(stream, line_count), **options)
 
 def _read_preserving_large_integers(reader, file_path, **options):
     """含空值的整数列可能先被 pandas 转成浮点数，超过 2**53 后无法从浮点数恢复原值。"""
@@ -950,9 +976,10 @@ def process_chunk(args):
                             except Exception as e:
                                 worker_logger.warning(f"合并单元格处理失败，区域({chunk_min_row},{df_min_col})-({chunk_max_row},{df_max_col}): {e}")
         else:  # CSV文件处理
-            # 先按记录切块，再统一移除空行，避免跨过空行读到下一个块的数据。
+            # 只解析本块的完整记录，让 pandas 在类型推断前跳过物理空行。
             df_chunk = _read_preserving_large_integers(
-                pd.read_csv, file_path,
+                _read_csv_chunk, file_path,
+                window=csv_props.get('window'),
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],
@@ -960,17 +987,11 @@ def process_chunk(args):
                 nrows=nrows,
                 header=None,
                 names=range(len(headers)),
-                skip_blank_lines=False,
                 engine='python'  # 使用python引擎以处理复杂CSV
             )
             # 首行比表头宽时 pandas 会将前几列用作索引，先还原源列顺序。
             if not isinstance(df_chunk.index, pd.RangeIndex):
                 df_chunk = df_chunk.reset_index()
-            # 关闭自动跳过空行后，只有空白字符的一行会读成首列字符串。
-            if not df_chunk.empty and pd.api.types.is_string_dtype(df_chunk.dtypes.iloc[0]):
-                blank = df_chunk.iloc[:, 0].map(lambda x: isinstance(x, str) and not x.strip())
-                if blank.any():
-                    df_chunk = df_chunk[~(blank & df_chunk.iloc[:, 1:].isna().all(axis=1))]
 
         # 移除完全为空的行
         df_chunk = df_chunk.dropna(how='all')
@@ -2022,7 +2043,8 @@ def file_to_database(
             else:
                 csv_props = detect_csv_properties(file_path)
 
-            file_info = get_csv_info(file_path, csv_props)
+            file_info = get_csv_info(file_path, csv_props, chunk_size=chunk_size)
+            csv_props = file_info['csv_props']
             logger.info(f"CSV文件编码: {csv_props['encoding']}, 分隔符: {repr(csv_props['sep'])}")
 
             # CSV文件只有一个工作表
@@ -2208,8 +2230,11 @@ def file_to_database(
                 if file_type == 'excel' or (file_type == 'csv' and csv_props['has_header']):
                     skiprows += 1  # 额外跳过表头行
 
+                chunk_props = csv_props
+                if file_type == 'csv':
+                    chunk_props = {**csv_props, 'window': file_info['chunk_windows'][chunk_id]}
                 tasks.append((chunk_id, file_path, current_sheet, skiprows, chunk_size,
-                            headers, merged_ranges, file_type, csv_props, transform_rules))
+                            headers, merged_ranges, file_type, chunk_props, transform_rules))
 
             processed_rows = 0
 

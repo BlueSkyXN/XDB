@@ -55,6 +55,58 @@ def import_chunks(source, db_path, *options, chunk_size=2):
 
 
 class XDBRegressionTests(unittest.TestCase):
+    def test_csv_blank_lines_do_not_bypass_text_unique_constraints(self):
+        for size, last, seed in ((99, 124, "124"), (2, 123, "seed"), (1, 124, "124")):
+            with self.subTest(size=size), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.csv"
+                db_path = Path(tmp) / "dest.db"
+                source.write_text(f"code,label\n123,first\n\n{last},last\n", encoding="utf-8")
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute("CREATE TABLE dest(code TEXT UNIQUE, label TEXT)")
+                    conn.execute("INSERT INTO dest VALUES(?, 'original')", (seed,))
+                    conn.commit()
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    import_chunks(source, db_path, "--mode", "append", chunk_size=size)
+                self.assertIn("UNIQUE constraint failed: dest.code", failure.exception.stdout)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [(seed, "original")])
+
+    def test_csv_blank_lines_precede_headers_and_do_not_coerce_transforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            source.write_bytes(b'\xef\xbb\xbf\r\n   \r\ncode,label\r\n123,"first\r\n\r\nline"\r\n\r\n124,last\r\n')
+            import_chunks(source, db_path, "--csv-encoding", "utf-8",
+                          "--column-transform", "Sheet1:code:prefix:C-", chunk_size=99)
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute("SELECT code, label FROM dest ORDER BY id").fetchall()
+            self.assertEqual(rows, [("C-123", "first  line"), ("C-124", "last")])
+
+    def test_csv_blank_leading_line_with_and_without_headers(self):
+        for header in (True, False):
+            with self.subTest(header=header), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / "source.csv"
+                db_path = Path(tmp) / "dest.db"
+                source.write_text("\n" + ("seq,v\n" if header else "") + 'a,first\n"   ",\nb,last\n', encoding="utf-8")
+                import_chunks(source, db_path, *([] if header else ["--csv-no-header"]), chunk_size=1)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    columns = [col[1] for col in conn.execute("PRAGMA table_info(dest)")]
+                    rows = conn.execute("SELECT * FROM dest ORDER BY id").fetchall()
+                self.assertEqual(columns[1:], ["seq", "v"] if header else ["Column_1", "Column_2"])
+                self.assertEqual(rows, [(1, "a", "first"), (2, "   ", None), (3, "b", "last")])
+
+    def test_csv_blank_input_cannot_drop_existing_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            source.write_text("\n   \n\n", encoding="utf-8")
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript("CREATE TABLE dest(code TEXT); INSERT INTO dest VALUES('original');")
+            with self.assertRaises(subprocess.CalledProcessError):
+                import_chunks(source, db_path)
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("SELECT code FROM dest").fetchall(), [("original",)])
+
     def test_csv_chunks_count_quoted_multiline_fields_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.csv"
