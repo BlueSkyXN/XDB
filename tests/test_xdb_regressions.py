@@ -303,6 +303,40 @@ class XDBRegressionTests(unittest.TestCase):
                 rows = conn.execute("SELECT code FROM dest ORDER BY id").fetchall()
             self.assertEqual(rows, [("9223372036854775808",), ("9223372036854775809",)])
 
+    def test_sqlite_type_inference_requires_at_least_95_percent(self):
+        XDB = import_xdb()
+        for count, total, expected in (
+            (1, 2, "TEXT"), (18, 19, "TEXT"), (19, 20, "INTEGER"),
+            (19, 21, "TEXT"), (20, 21, "INTEGER"), (95, 101, "TEXT"),
+        ):
+            with self.subTest(count=count, total=total):
+                sample = [["000134"]] * count + [["AZ5"]] * (total - count)
+                self.assertEqual(XDB.detect_column_types(sample, ["code"]), [expected])
+
+    def test_sqlite_sparse_mixed_codes_keep_leading_zeros_across_chunks(self):
+        for suffix in ("csv", "xlsx"):
+            for size in (1, 99):
+                with self.subTest(suffix=suffix, size=size), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / f"source.{suffix}"
+                    db_path = Path(tmp) / "dest.db"
+                    write_rows(source, [
+                        ["code", "other", "qty", "amount"],
+                        ["000134", "000134", 1, 1.25],
+                        ["AZ5", "134", 2, 2.5],
+                        [None, "AZ5", 3, 3.75],
+                    ])
+                    import_chunks(source, db_path, chunk_size=size)
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        types = {col[1]: col[2] for col in conn.execute("PRAGMA table_info(dest)")}
+                        rows = conn.execute("SELECT code, other, qty, amount FROM dest ORDER BY id").fetchall()
+                    self.assertEqual([types[c] for c in ("code", "other", "qty", "amount")],
+                                     ["TEXT", "TEXT", "INTEGER", "REAL"])
+                    self.assertEqual(rows, [
+                        ("000134", "000134", 1, 1.25),
+                        ("AZ5", "134", 2, 2.5),
+                        (None, "AZ5", 3, 3.75),
+                    ])
+
     def test_sqlite_text_columns_keep_spelling_and_missing_values_across_chunks(self):
         for suffix in ("csv", "xlsx"):
             for size in (1, 99):

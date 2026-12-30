@@ -591,8 +591,10 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
                     if isinstance(x, str) and str_len > 255:
                         type_counters['long_text'] += 1
 
-                # 根据统计结果确定最佳类型（95%一致性阈值）
-                threshold = max(1, int(total_values * 0.95))
+                # SQLite 至少需要 95% 的非空样本一致，向下取整会让两个样本中的一个就达标。
+                # MySQL 保留原有建表规则。
+                required = total_values * 0.95
+                threshold = math.ceil(required) if db_type == 'sqlite' else max(1, int(required))
 
                 if type_counters['integer'] >= threshold:
                     column_type = 'INTEGER' if db_type == 'sqlite' else 'INT'
