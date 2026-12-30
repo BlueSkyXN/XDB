@@ -107,6 +107,20 @@ class XDBRegressionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT code FROM dest").fetchall(), [("original",)])
 
+    def test_csv_row_fallback_applies_each_transform_once(self):
+        XDB = import_xdb()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            source.write_text("code,label\n123,first\n\n124,last\n", encoding="utf-8")
+            info = XDB.get_csv_info(str(source), chunk_size=99)
+            props = {**info["csv_props"], "window": info["chunk_windows"][0]}
+            args = (0, str(source), "Sheet1", 1, 99, info["headers"], [], "csv", props,
+                    {"code": "prefix:C-", "label": "suffix:!"})
+            expected = (0, [("C-123", "first!"), ("C-124", "last!")], None)
+            self.assertEqual(XDB.process_chunk(args), expected)
+            with patch.object(XDB.pd.DataFrame, "select_dtypes", side_effect=RuntimeError("fallback")):
+                self.assertEqual(XDB.process_chunk(args), expected)
+
     def test_csv_chunks_count_quoted_multiline_fields_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.csv"

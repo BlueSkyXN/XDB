@@ -1009,6 +1009,7 @@ def process_chunk(args):
         df_chunk = df_chunk.dropna(how='all')
 
         # 优化的数据处理 - 使用pandas向量化操作
+        transformed_headers = set()
         try:
             # 确保DataFrame列数与headers匹配
             if len(df_chunk.columns) > len(headers):
@@ -1028,6 +1029,7 @@ def process_chunk(args):
                         df_chunk[header] = df_chunk[header].apply(
                             lambda x: apply_column_transformation(x, transform_rules[header])
                         )
+                        transformed_headers.add(header)
 
             # 向量化字符串清理（仅对字符串列）
             import unicodedata
@@ -1076,7 +1078,7 @@ def process_chunk(args):
                 processed_row = []
                 for i in range(len(headers)):
                     cell_value = row[i] if i < len(row) else None
-                    if transform_rules and headers[i] in transform_rules:
+                    if transform_rules and headers[i] in transform_rules and headers[i] not in transformed_headers:
                         cell_value = apply_column_transformation(cell_value, transform_rules[headers[i]])
                     if is_nan_or_empty(cell_value):
                         processed_row.append(None)
