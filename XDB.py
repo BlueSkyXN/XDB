@@ -815,8 +815,12 @@ def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
 def _is_sqlite_text_type(kind):
     return 'INT' not in kind and any(token in kind for token in ('CHAR', 'CLOB', 'TEXT'))
 
-def _read_preserving_large_integers(reader, file_path, *, target_types=None, **options):
-    """含空值或小数的整数列可能先被 pandas 转成浮点数，超过 2**53 后需要回查原值。"""
+def _read_preserving_large_integers(reader, file_path, *, db_type='sqlite', target_types=None, **options):
+    """SQLite 读到可能丢失精度的浮点数时，回查原始整数。"""
+    # 按整数串重读会让 MySQL 把原来的 DOUBLE 列推断为 INT，超出该类型范围的大整数将无法写入。
+    if db_type != 'sqlite':
+        return reader(file_path, **options)
+
     target_types = target_types or {}
     # SQLite 文本列按源单元格读取，避免某一块只有数字时丢失前导零或把缺失标记当作正文。
     text_columns = {name: object for name, kind in target_types.items() if _is_sqlite_text_type(kind)}
@@ -840,7 +844,7 @@ def _read_preserving_large_integers(reader, file_path, *, target_types=None, **o
                 frame[name] = frame[name].astype(object).where(~exact, original[name])
     return frame
 
-def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None):
+def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None, *, db_type='sqlite'):
     """获取样本数据用于类型检测，支持Excel和CSV"""
     logger = logging.getLogger(__name__)
 
@@ -852,7 +856,7 @@ def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None,
         if file_type == 'excel':
             # Excel处理逻辑
             df_sample = _read_preserving_large_integers(
-                pd.read_excel, file_path,
+                pd.read_excel, file_path, db_type=db_type,
                 sheet_name=0 if sheet_name is None else sheet_name,
                 nrows=sample_size + 1  # 读取部分数据
             )
@@ -863,7 +867,7 @@ def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None,
 
             # 使用pandas读取CSV
             df_sample = _read_preserving_large_integers(
-                pd.read_csv, file_path,
+                pd.read_csv, file_path, db_type=db_type,
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],
@@ -947,6 +951,7 @@ def process_chunk(args):
     """处理单个数据块的函数(用于并行处理)，支持Excel和CSV"""
     chunk_id, file_path, sheet_name, skiprows, nrows, headers, merged_ranges, file_type, csv_props, transform_rules = args[:10]
     target_types = args[10] if len(args) > 10 else None
+    db_type = args[11] if len(args) > 11 else 'sqlite'
 
     # 每个进程使用独立的日志记录器（并发安全增强版）
     import threading
@@ -971,7 +976,7 @@ def process_chunk(args):
             # Excel文件处理
             df_chunk = _read_preserving_large_integers(
                 pd.read_excel, file_path,
-                target_types=target_types,
+                db_type=db_type, target_types=target_types,
                 sheet_name=sheet_name,
                 skiprows=skiprows,
                 nrows=nrows,
@@ -1022,7 +1027,7 @@ def process_chunk(args):
             # 只解析本块的完整记录，让 pandas 在类型推断前跳过物理空行。
             df_chunk = _read_preserving_large_integers(
                 _read_csv_chunk, file_path,
-                target_types=target_types,
+                db_type=db_type, target_types=target_types,
                 window=csv_props.get('window'),
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
@@ -2217,8 +2222,10 @@ def file_to_database(
 
             # 获取样本数据并检测类型
             if not table_exists:
-                sample_data, _ = get_sample_data(file_path, current_sheet if file_type == 'excel' else None,
-                                              file_type=file_type, csv_props=csv_props)
+                sample_data, _ = get_sample_data(
+                    file_path, current_sheet if file_type == 'excel' else None,
+                    file_type=file_type, csv_props=csv_props, db_type=db_type,
+                )
 
                 if effective_field_mode == 'mapping' and excel_to_db_mapping:
                     # 使用映射创建表
@@ -2289,7 +2296,7 @@ def file_to_database(
                 if file_type == 'csv':
                     chunk_props = {**csv_props, 'window': file_info['chunk_windows'][chunk_id]}
                 tasks.append((chunk_id, file_path, current_sheet, skiprows, chunk_size,
-                            headers, merged_ranges, file_type, chunk_props, transform_rules, target_types))
+                            headers, merged_ranges, file_type, chunk_props, transform_rules, target_types, db_type))
 
             processed_rows = 0
 

@@ -627,6 +627,36 @@ class XDBRegressionTests(unittest.TestCase):
             self.assertEqual(columns[:3], ["xdb_id", "ID", "Name"])
             self.assertEqual(rows, [(1, 1, "Alice")])
 
+    def test_mysql_keeps_double_for_large_integers_with_gaps(self):
+        XDB = import_xdb()
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                write_rows(source, [
+                    ["qty", "token"], [1, "9007199254740993"], [2, None],
+                    [3, "-9007199254740995"], [4, None],
+                ])
+                with patch.object(XDB, "pymysql") as driver, patch.object(XDB, "tqdm"):
+                    conn = driver.connect.return_value
+                    cursor = conn.cursor.return_value.__enter__.return_value
+                    cursor.fetchone.return_value = {"count": 0}
+                    cursor.fetchall.return_value = []
+                    result = XDB.file_to_database(
+                        str(source), "mysql", {}, target_table="dest", max_indices=0,
+                        max_workers=1, chunk_size=2,
+                    )
+
+                self.assertTrue(result["success"], result)
+                ddl, = [args[0] for args, _ in cursor.execute.call_args_list if "CREATE TABLE" in args[0]]
+                self.assertIn("`qty` INT", ddl)
+                self.assertIn("`token` DOUBLE", ddl)
+                conn.rollback.assert_not_called()
+                cursor.executemany.assert_called_once()
+                self.assertEqual(cursor.executemany.call_args[0][1], [
+                    (1, float("9007199254740993")), (2, None),
+                    (3, float("-9007199254740995")), (4, None),
+                ])
+
     def test_mysql_mapping_write_uses_source_column_order(self):
         XDB = import_xdb()
 
