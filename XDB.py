@@ -54,6 +54,15 @@ from itertools import islice
 import chardet
 import math
 
+try:
+    from pandas._libs.parsers import STR_NA_VALUES as _EXCEL_NA_STRINGS
+except ImportError:
+    # pandas 未暴露解析器常量时，沿用 read_excel 文档列出的默认缺失标记。
+    _EXCEL_NA_STRINGS = {
+        '', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan',
+        '1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null',
+    }
+
 # SQL安全工具函数
 def validate_sql_identifier(name):
     """验证SQL标识符安全性（表名、列名等）"""
@@ -912,8 +921,13 @@ def get_merged_cells_info(file_path, sheet_name, file_type=None):
                     merged_cell_range.max_row,
                     merged_cell_range.max_col
                 )
-                merged_value = ws.cell(row=min_row, column=min_col).value
-                merged_ranges.append((min_row, min_col, max_row, max_col, merged_value))
+                anchor = ws.cell(row=min_row, column=min_col)
+                # 普通读取已将错误单元格和缺失标记转为空，不再用原始字面量覆盖分片。
+                if anchor.data_type == 'e' or anchor.value is None:
+                    continue
+                if isinstance(anchor.value, str) and anchor.value in _EXCEL_NA_STRINGS:
+                    continue
+                merged_ranges.append((min_row, min_col, max_row, max_col, anchor.value))
         finally:
             # 确保资源总是被释放
             if wb is not None:

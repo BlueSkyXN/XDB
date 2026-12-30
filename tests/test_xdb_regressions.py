@@ -352,6 +352,43 @@ class XDBRegressionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [("seed", "9007199254740994")])
 
+    def test_excel_merged_cells_match_plain_missing_values_before_transforms(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "merged.xlsx"
+            wb = Workbook()
+            ws = wb.active
+            ws.title = "Sheet1"
+            ws.append(["tag", "merged", "plain", "fault", "direct"])
+            pairs = [("NaN", "#N/A"), ("0007", "live"), ("NAN", "none"), ("NA", "#DIV/0!")]
+            for i, (text, value) in enumerate(pairs):
+                start = 2 + i * 2
+                for row in (start, start + 1):
+                    ws.append([str(row), text, text, value, value])
+                ws.merge_cells(f"B{start}:B{start+1}")
+                ws.merge_cells(f"D{start}:D{start+1}")
+            wb.save(source)
+            wb.close()
+
+            for size, transform in ((1, True), (4, True), (4, False)):
+                with self.subTest(size=size, transform=transform):
+                    db_path = Path(tmp) / f"dest-{size}-{transform}.db"
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        conn.execute("CREATE TABLE dest(tag TEXT, merged TEXT, plain TEXT, fault TEXT, direct TEXT)")
+                    columns = ("merged", "plain", "fault", "direct")
+                    rules = ";".join(f"Sheet1:{name}:prefix:x-" for name in columns)
+                    options = ["--column-transform", rules] if transform else []
+                    import_chunks(source, db_path, "--mode", "append", *options, chunk_size=size)
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        rows = conn.execute("SELECT merged, plain, fault, direct FROM dest ORDER BY rowid").fetchall()
+                    prefix = "x-" if transform else ""
+                    expected = [
+                        (None, None, None, None),
+                        (prefix + "0007", prefix + "0007", prefix + "live", prefix + "live"),
+                        (prefix + "NAN", prefix + "NAN", prefix + "none", prefix + "none"),
+                        (None, None, None, None),
+                    ]
+                    self.assertEqual(rows, [values for values in expected for _ in range(2)])
+
     def test_excel_numeric_cells_preserve_text_without_reformatting_literals(self):
         for size in (1, 99):
             with self.subTest(chunk_size=size), tempfile.TemporaryDirectory() as tmp:
