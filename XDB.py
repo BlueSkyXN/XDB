@@ -796,7 +796,12 @@ def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
 def _read_preserving_large_integers(reader, file_path, *, target_types=None, **options):
     """含空值或小数的整数列可能先被 pandas 转成浮点数，超过 2**53 后需要回查原值。"""
     target_types = target_types or {}
-    frame = reader(file_path, **options)
+    # SQLite 文本列按源单元格读取，避免某一块只有数字时丢失前导零或把缺失标记当作正文。
+    text_columns = {
+        name: object for name, kind in target_types.items()
+        if 'INT' not in kind and any(token in kind for token in ('CHAR', 'CLOB', 'TEXT'))
+    }
+    frame = reader(file_path, dtype=text_columns or None, **options)
     at_risk = {}
     for name, column in frame.items():
         if pd.api.types.is_float_dtype(column) and (column.hasnans or 'INT' in target_types.get(name, '')):
@@ -805,7 +810,7 @@ def _read_preserving_large_integers(reader, file_path, *, target_types=None, **o
                 at_risk[name] = str
 
     if at_risk:
-        original = reader(file_path, dtype=at_risk, **options)
+        original = reader(file_path, dtype={**text_columns, **at_risk}, **options)
         for name in at_risk:
             # 只有原始非空值都是整数时才替换，保留小数和科学计数法的正常推断。
             if all(is_integer_value(value) for value in original[name].dropna()):

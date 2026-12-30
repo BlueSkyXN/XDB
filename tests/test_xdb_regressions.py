@@ -253,6 +253,41 @@ class XDBRegressionTests(unittest.TestCase):
                 rows = conn.execute("SELECT code FROM dest ORDER BY id").fetchall()
             self.assertEqual(rows, [("9223372036854775808",), ("9223372036854775809",)])
 
+    def test_sqlite_text_columns_keep_spelling_and_missing_values_across_chunks(self):
+        for suffix in ("csv", "xlsx"):
+            for size in (1, 99):
+                with self.subTest(suffix=suffix, size=size), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / f"source.{suffix}"
+                    db_path = Path(tmp) / "dest.db"
+                    write_rows(source, [
+                        ["code", "serial", "amount"],
+                        ["000134", "9223372036854775812", "1e2"],
+                        ["000015", None, "-2.5E-3"],
+                        ["AZ5", "NaN", "0.75"],
+                        ["XT2", "9223372036854775813", "1.25"],
+                    ])
+                    import_chunks(source, db_path, "--column-transform", "Sheet1:serial:prefix:V-", chunk_size=size)
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        rows = conn.execute("SELECT code, serial, amount FROM dest ORDER BY id").fetchall()
+                    self.assertEqual(rows, [
+                        ("000134", "V-9223372036854775812", 100.0),
+                        ("000015", None, -0.0025),
+                        ("AZ5", None, 0.75),
+                        ("XT2", "V-9223372036854775813", 1.25),
+                    ])
+
+    def test_sqlite_text_append_preserves_mapped_codes_but_keeps_numeric_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            source.write_text("code,qty\n000123,10\n,11\n000124,12\n", encoding="utf-8")
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.execute("CREATE TABLE dest(number INTEGER, tag TEXT)")
+            import_chunks(source, db_path, "--mode", "append", "--mapping", "Sheet1:qty=number,code=tag")
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute("SELECT tag, number, typeof(number) FROM dest ORDER BY rowid").fetchall()
+            self.assertEqual(rows, [("000123", 10, "integer"), (None, 11, "integer"), ("000124", 12, "integer")])
+
     def test_missing_values_do_not_distort_types_or_become_transformed_text(self):
         for suffix in ("csv", "xlsx"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
