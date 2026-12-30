@@ -256,7 +256,7 @@ class XDBRegressionTests(unittest.TestCase):
                 "--quiet",
             )
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 rows = conn.execute("SELECT aa, bb FROM mapped ORDER BY aa").fetchall()
 
             self.assertEqual(rows, [(1, "x"), (2, "y"), (3, "z")])
@@ -287,7 +287,7 @@ class XDBRegressionTests(unittest.TestCase):
                 "--quiet",
             )
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 table_info = conn.execute("PRAGMA table_info(mapped)").fetchall()
                 rows = conn.execute("SELECT aa, bb FROM mapped ORDER BY aa").fetchall()
 
@@ -331,7 +331,7 @@ class XDBRegressionTests(unittest.TestCase):
                 "--quiet",
             )
 
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn:
                 table_info = conn.execute("PRAGMA table_info(sample)").fetchall()
                 rows = conn.execute("SELECT xdb_id, ID, Name FROM sample").fetchall()
 
