@@ -218,6 +218,31 @@ class XDBRegressionTests(unittest.TestCase):
             with closing(sqlite3.connect(db_path)) as conn:
                 self.assertEqual(conn.execute("SELECT seq FROM dest").fetchall(), [(3,)])
 
+    def test_sqlite_integer_target_keeps_large_integers_in_a_mixed_column(self):
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                db_path = Path(tmp) / "dest.db"
+                write_rows(source, [
+                    ["amount", "label"],
+                    ["9007199254740993", "exact"],
+                    ["3.25", "small"],
+                    ["-9007199254740995", "negative"],
+                    ["-2.5e-3", "scientific"],
+                ])
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.execute("CREATE TABLE dest(code INTEGER, label TEXT)")
+                import_chunks(source, db_path, "--mode", "append", "--mapping",
+                              "Sheet1:label=label,amount=code", chunk_size=99)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    rows = conn.execute("SELECT code, typeof(code) FROM dest ORDER BY rowid").fetchall()
+                self.assertEqual(rows, [
+                    (9007199254740993, "integer"),
+                    (3.25, "real"),
+                    (-9007199254740995, "integer"),
+                    (-0.0025, "real"),
+                ])
+
     def test_numeric_chunks_preserve_unsigned_values_in_inferred_text_column(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "source.csv"

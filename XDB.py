@@ -793,12 +793,13 @@ def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
         stream.seek(offset)
         return pd.read_csv(_CSVLines(stream, line_count), **options)
 
-def _read_preserving_large_integers(reader, file_path, **options):
-    """含空值的整数列可能先被 pandas 转成浮点数，超过 2**53 后无法从浮点数恢复原值。"""
+def _read_preserving_large_integers(reader, file_path, *, target_types=None, **options):
+    """含空值或小数的整数列可能先被 pandas 转成浮点数，超过 2**53 后需要回查原值。"""
+    target_types = target_types or {}
     frame = reader(file_path, **options)
     at_risk = {}
     for name, column in frame.items():
-        if pd.api.types.is_float_dtype(column) and column.hasnans:
+        if pd.api.types.is_float_dtype(column) and (column.hasnans or 'INT' in target_types.get(name, '')):
             magnitude = column.abs()
             if ((magnitude >= 2**53) & (magnitude < math.inf)).any():
                 at_risk[name] = str
@@ -809,6 +810,10 @@ def _read_preserving_large_integers(reader, file_path, **options):
             # 只有原始非空值都是整数时才替换，保留小数和科学计数法的正常推断。
             if all(is_integer_value(value) for value in original[name].dropna()):
                 frame[name] = original[name]
+            elif 'INT' in target_types.get(name, ''):
+                # 混合列只恢复超出精确浮点范围的整数字面量，SQLite 按 INTEGER 亲和性写入。
+                exact = original[name].map(lambda value: is_integer_value(value) and abs(int(value)) >= 2**53)
+                frame[name] = frame[name].astype(object).where(~exact, original[name])
     return frame
 
 def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None):
@@ -911,8 +916,8 @@ def get_merged_cells_info(file_path, sheet_name, file_type=None):
 
 def process_chunk(args):
     """处理单个数据块的函数(用于并行处理)，支持Excel和CSV"""
-    chunk_id, file_path, sheet_name, skiprows, nrows, headers, merged_ranges, file_type, csv_props, transform_rules = args
-    # 注意:这里增加了transform_rules参数!
+    chunk_id, file_path, sheet_name, skiprows, nrows, headers, merged_ranges, file_type, csv_props, transform_rules = args[:10]
+    target_types = args[10] if len(args) > 10 else None
 
     # 每个进程使用独立的日志记录器（并发安全增强版）
     import threading
@@ -937,6 +942,7 @@ def process_chunk(args):
             # Excel文件处理
             df_chunk = _read_preserving_large_integers(
                 pd.read_excel, file_path,
+                target_types=target_types,
                 sheet_name=sheet_name,
                 skiprows=skiprows,
                 nrows=nrows,
@@ -979,6 +985,7 @@ def process_chunk(args):
             # 只解析本块的完整记录，让 pandas 在类型推断前跳过物理空行。
             df_chunk = _read_preserving_large_integers(
                 _read_csv_chunk, file_path,
+                target_types=target_types,
                 window=csv_props.get('window'),
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
@@ -2201,6 +2208,16 @@ def file_to_database(
                     # 创建表结构
                     db.create_table(table_name, headers, column_types, has_pk=False)
 
+            # 按源列位置传递实际 SQLite 目标列类型，兼容追加、重命名和映射过滤。
+            target_types = {}
+            if db_type == 'sqlite':
+                columns = db.get_table_columns(table_name)
+                types_by_name = {name.casefold(): column['type'].upper() for name, column in columns.items()}
+                for i, header in enumerate(headers):
+                    target = excel_to_db_mapping.get(header) if excel_to_db_mapping else header
+                    if target:
+                        target_types[i] = types_by_name.get(target.casefold(), '')
+
             # 获取合并单元格信息（仅Excel文件）
             merged_ranges = []
             if file_type == 'excel':
@@ -2234,7 +2251,7 @@ def file_to_database(
                 if file_type == 'csv':
                     chunk_props = {**csv_props, 'window': file_info['chunk_windows'][chunk_id]}
                 tasks.append((chunk_id, file_path, current_sheet, skiprows, chunk_size,
-                            headers, merged_ranges, file_type, chunk_props, transform_rules))
+                            headers, merged_ranges, file_type, chunk_props, transform_rules, target_types))
 
             processed_rows = 0
 
