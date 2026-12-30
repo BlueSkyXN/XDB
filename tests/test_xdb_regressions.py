@@ -55,6 +55,55 @@ def import_chunks(source, db_path, *options):
 
 
 class XDBRegressionTests(unittest.TestCase):
+    def test_numeric_chunks_preserve_integer_values_and_order(self):
+        for suffix, options in (("csv", ()), ("xlsx", ("--mapping", "Sheet1:amount=amount,seq=seq"))):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                db_path = Path(tmp) / "dest.db"
+                write_rows(source, [
+                    ["seq", "amount"],
+                    [1, 10],
+                    [2, 20],
+                    ["9007199254740993", 1.25],
+                    ["9007199254740995", 2.25],
+                    [5, 50],
+                ])
+                import_chunks(source, db_path, *options)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    rows = conn.execute("SELECT seq, typeof(seq), amount FROM dest ORDER BY id").fetchall()
+
+                self.assertEqual(rows, [
+                    (1, "integer", 10.0),
+                    (2, "integer", 20.0),
+                    (9007199254740993, "integer", 1.25),
+                    (9007199254740995, "integer", 2.25),
+                    (5, "integer", 50.0),
+                ])
+
+    def test_numeric_chunks_roll_back_on_existing_integer_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            write_rows(source, [["seq"], [1], [2], [3], [4], [5]])
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript("CREATE TABLE dest(seq INTEGER UNIQUE); INSERT INTO dest VALUES(3);")
+
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                import_chunks(source, db_path, "--mode", "append")
+            self.assertIn("UNIQUE constraint failed: dest.seq", failure.exception.stdout)
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("SELECT seq FROM dest").fetchall(), [(3,)])
+
+    def test_numeric_chunks_preserve_unsigned_values_in_inferred_text_column(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            write_rows(source, [["seq", "code"], [1, "9223372036854775808"], [2, "9223372036854775809"]])
+            import_chunks(source, db_path)
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute("SELECT code FROM dest ORDER BY id").fetchall()
+            self.assertEqual(rows, [("9223372036854775808",), ("9223372036854775809",)])
+
     def test_missing_values_do_not_distort_types_or_become_transformed_text(self):
         for suffix in ("csv", "xlsx"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:

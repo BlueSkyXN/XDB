@@ -1022,15 +1022,17 @@ def process_chunk(args):
             # 处理NaN值 - 使用pandas的优化方法
             df_chunk = df_chunk.where(pd.notnull(df_chunk), None)
 
-            # 处理pandas Timestamp类型转换为字符串
+            # 时间戳和超出有符号 64 位范围的整数按文本写入
             for col in df_chunk.columns:
-                if df_chunk[col].dtype.name.startswith('datetime'):
+                if df_chunk[col].dtype.name == 'uint64':
+                    df_chunk[col] = df_chunk[col].map(lambda x: x if is_integer_value(x) else str(x))
+                elif df_chunk[col].dtype.name.startswith('datetime'):
                     df_chunk[col] = df_chunk[col].dt.strftime('%Y-%m-%d %H:%M:%S')
                 elif any(isinstance(val, pd.Timestamp) for val in df_chunk[col].dropna().iloc[:5] if val is not None):
                     df_chunk[col] = df_chunk[col].apply(lambda x: x.strftime('%Y-%m-%d %H:%M:%S') if isinstance(x, pd.Timestamp) else x)
 
-            # 转换为元组列表（最后一步才转换以减少内存使用）
-            processed_data = [tuple(row) for row in df_chunk.values]
+            # 按列保留原生标量，避免整块转成浮点数或让 SQLite 把 NumPy 整数当作二进制。
+            processed_data = list(df_chunk.itertuples(index=False, name=None))
 
             # 显式清理DataFrame内存
             del df_chunk
@@ -1041,7 +1043,7 @@ def process_chunk(args):
             # 回退到原始方法以确保兼容性
             worker_logger.warning(f"向量化处理失败，回退到行级处理: {e}")
             processed_data = []
-            for row in df_chunk.values.tolist():
+            for row in df_chunk.itertuples(index=False, name=None):
                 processed_row = []
                 for i in range(len(headers)):
                     cell_value = row[i] if i < len(row) else None
