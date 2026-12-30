@@ -564,8 +564,8 @@ python XDB.py 企业数据.xlsx --db-type mysql --mysql-database company_db \
    - 对于极大文件，考虑先拆分Excel
 
 6. **NaN值与特殊值处理**：
-   - 程序会自动处理NaN值转换为NULL
-   - 对于特殊的空值处理需求，可以通过字段转换规则实现
+   - Excel 和 CSV 读取时识别为缺失的值（包括 NaN）不参与字段类型推断和字段转换，写入数据库时为 `NULL`。
+   - 整行都为空时跳过该行，只有部分字段为空时保留该行。
 
 ## 常见问题与解决方案
 

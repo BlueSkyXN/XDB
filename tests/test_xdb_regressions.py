@@ -1,8 +1,10 @@
+import csv
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,7 +33,57 @@ def run_xdb(*args):
     )
 
 
+def write_rows(path, rows):
+    if path.suffix == ".csv":
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            csv.writer(handle).writerows(rows)
+    else:
+        wb = Workbook()
+        wb.active.title = "Sheet1"
+        for row in rows:
+            wb.active.append(row)
+        wb.save(path)
+        wb.close()
+
+
+def import_chunks(source, db_path, *options):
+    return run_xdb(
+        str(source), "--db-type", "sqlite", "--sqlite-path", str(db_path),
+        "--target-table", "dest", "--workers", "2", "--chunk-size", "2", "--quiet",
+        *options,
+    )
+
+
 class XDBRegressionTests(unittest.TestCase):
+    def test_missing_values_do_not_distort_types_or_become_transformed_text(self):
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                db_path = Path(tmp) / "dest.db"
+                write_rows(source, [
+                    ["seq", "label", "missing", "amount"],
+                    [1, None, None, "1e2"],
+                    [2, "NaN", None, "-2.5E-2"],
+                    [3, "hello", None, "2.5e1"],
+                    [4, None, None, "4E-3"],
+                    [5, None, None, "6e3"],
+                ])
+                import_chunks(source, db_path, "--column-transform", "Sheet1:label:prefix:x-")
+                with closing(sqlite3.connect(db_path)) as conn:
+                    types = {col[1]: col[2] for col in conn.execute("PRAGMA table_info(dest)")}
+                    rows = conn.execute("SELECT seq, label, missing, amount FROM dest ORDER BY id").fetchall()
+
+                self.assertEqual(rows, [
+                    (1, None, None, 100.0),
+                    (2, None, None, -0.025),
+                    (3, "x-hello", None, 25.0),
+                    (4, None, None, 0.004),
+                    (5, None, None, 6000.0),
+                ])
+                self.assertEqual(types["label"], "TEXT")
+                self.assertEqual(types["missing"], "TEXT")
+                self.assertEqual(types["amount"], "REAL")
+
     def test_sqlite_memory_probe_preserves_mmap_limits_and_fallback(self):
         XDB = import_xdb()
         cases = [

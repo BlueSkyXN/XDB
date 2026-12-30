@@ -544,7 +544,7 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
     for i, column_data in enumerate(columns):
         try:
             # 移除空值
-            non_empty = [x for x in column_data if x is not None and str(x).strip() != '']
+            non_empty = [x for x in column_data if pd.notna(x) and str(x).strip() != '']
             if not non_empty:
                 # 默认字符串类型
                 column_type = 'TEXT' if db_type == 'sqlite' else 'VARCHAR(255)'
@@ -2418,7 +2418,7 @@ def parse_inline_mapping(mapping_str):
 
 def apply_column_transformation(excel_value, transform_rule):
     """应用字段转换规则"""
-    if not transform_rule or excel_value is None:
+    if not transform_rule or pd.isna(excel_value):
         return excel_value
 
     # 转换规则示例: 'uppercase', 'lowercase', 'trim', 'prefix:ABC', 'suffix:XYZ', 'replace:old,new'
