@@ -354,6 +354,46 @@ class XDBRegressionTests(unittest.TestCase):
                 sample = [["000134"]] * count + [["AZ5"]] * (total - count)
                 self.assertEqual(XDB.detect_column_types(sample, ["code"]), [expected])
 
+    def test_sqlite_inferred_text_keeps_distinct_integer_spellings_after_skipping_gaps(self):
+        for suffix in ("csv", "xlsx"):
+            for count, mapped, size in ((19, False, 99), (20, True, 2)):
+                with self.subTest(suffix=suffix, count=count), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / f"source.{suffix}"
+                    db_path = Path(tmp) / "dest.db"
+                    values = ["000134", "134", *map(str, range(200, 200 + count - 2)), "AZ5", None, None]
+                    rows = [["tag", "original" if mapped else "code", "qty"]]
+                    for i, value in enumerate(values):
+                        rows.append([f"r{i}", value, "000135" if i == 0 else value])
+                    options = ("--mode", "append", "--mapping", "Sheet1:qty=qty,original=code") if mapped else ()
+                    write_rows(source, rows)
+                    import_chunks(source, db_path, *options, chunk_size=size)
+                    with closing(sqlite3.connect(db_path)) as conn:
+                        types = {col[1]: col[2] for col in conn.execute("PRAGMA table_info(dest)")}
+                        saved = conn.execute("SELECT code, qty FROM dest ORDER BY rowid").fetchall()
+                    self.assertEqual((types["code"], types["qty"]), ("TEXT", "INTEGER"))
+                    self.assertEqual([row[0] for row in saved], values)
+                    self.assertEqual(saved[:2], [("000134", 135), ("134", 134)])
+                    self.assertEqual(saved[-3:], [("AZ5", "AZ5"), (None, None), (None, None)])
+
+    def test_sqlite_keeps_numeric_samples_without_legacy_text_loss(self):
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                db_path = Path(tmp) / "dest.db"
+                codes = ["000134", "134", *map(str, range(200, 218))]
+                one_gap = [*codes[:-1], "AZ5", None]
+                no_gap = [*codes, "AZ5"]
+                # 首读为浮点列，整数精度重读产生的字符串不能用来认定旧列为文本。
+                numbers = ["9007199254740993", "09007199254740993", *range(16), None, None, None]
+                rows = [["code", "other", "number"], *zip(one_gap, no_gap, numbers)]
+                write_rows(source, rows)
+                import_chunks(source, db_path, chunk_size=99)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    types = {col[1]: col[2] for col in conn.execute("PRAGMA table_info(dest)")}
+                    saved = conn.execute("SELECT code, other, number FROM dest ORDER BY id LIMIT 2").fetchall()
+                self.assertEqual([types[c] for c in ("code", "other", "number")], ["INTEGER"] * 3)
+                self.assertEqual(saved, [(134, 134, 9007199254740993)] * 2)
+
     def test_sqlite_sparse_mixed_codes_keep_leading_zeros_across_chunks(self):
         for suffix in ("csv", "xlsx"):
             for size in (1, 99):

@@ -530,6 +530,29 @@ def is_date_value(value):
 
     return False
 
+def _sqlite_keep_legacy_text(values, counts):
+    """仅保护旧 TEXT 列改用 INTEGER 后会合并的不同整数写法。"""
+    # 旧版按含 NaN 的样本向下取整。还原被排除的浮点和日期计数，排除旧版的非文本列。
+    threshold = max(1, int(len(values) * 0.95))
+    if counts['integer'] >= threshold:
+        return False
+    missing = [x for x in values if pd.isna(x)]
+    floats = counts['float'] + sum(is_float_value(x) for x in missing)
+    dates = counts['date'] + sum(is_date_value(x) for x in missing)
+    if max(floats, dates, counts['boolean']) >= threshold:
+        return False
+
+    spellings = {}
+    for value in values:
+        if not is_integer_value(value):
+            continue
+        spelling = str(value)
+        if not re.fullmatch(r'[+-]?[0-9]+', spelling.strip()):
+            continue
+        if spellings.setdefault(int(value), spelling) != spelling:
+            return True
+    return False
+
 def detect_column_types(sample_data, headers, db_type='sqlite'):
     """分析样本数据，检测每列的数据类型，根据目标数据库类型返回适当的类型定义"""
     logger = logging.getLogger(__name__)
@@ -556,7 +579,8 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
     for i, column_data in enumerate(columns):
         try:
             # SQLite 按非缺失样本推断。MySQL 沿用含浮点 NaN 的样本，避免混合编号列被误建为 INT。
-            non_empty = [x for x in column_data if (db_type != 'sqlite' or pd.notna(x)) and str(x).strip() != '']
+            original = [x for x in column_data if str(x).strip() != '']
+            non_empty = [x for x in original if pd.notna(x)] if db_type == 'sqlite' else original
             if not non_empty:
                 # 默认字符串类型
                 column_type = 'TEXT' if db_type == 'sqlite' else 'VARCHAR(255)'
@@ -598,6 +622,8 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
 
                 if type_counters['integer'] >= threshold:
                     column_type = 'INTEGER' if db_type == 'sqlite' else 'INT'
+                    if db_type == 'sqlite' and _sqlite_keep_legacy_text(original, type_counters):
+                        column_type = 'TEXT'
                 elif type_counters['float'] >= threshold:
                     column_type = 'REAL' if db_type == 'sqlite' else 'DOUBLE'
                 elif type_counters['date'] >= threshold:
@@ -815,7 +841,7 @@ def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
 def _is_sqlite_text_type(kind):
     return 'INT' not in kind and any(token in kind for token in ('CHAR', 'CLOB', 'TEXT'))
 
-def _read_preserving_large_integers(reader, file_path, *, db_type='sqlite', target_types=None, **options):
+def _read_preserving_large_integers(reader, file_path, *, db_type='sqlite', target_types=None, sample=False, **options):
     """SQLite 读到可能丢失精度的浮点数时，回查原始整数。"""
     # 按整数串重读会让 MySQL 把原来的 DOUBLE 列推断为 INT，超出该类型范围的大整数将无法写入。
     if db_type != 'sqlite':
@@ -842,7 +868,12 @@ def _read_preserving_large_integers(reader, file_path, *, db_type='sqlite', targ
         for name, large in at_risk.items():
             # 只有原始非空值都是整数时才替换，保留小数和科学计数法的正常推断。
             if large and all(is_integer_value(value) for value in original[name].dropna()):
-                frame[name] = original[name]
+                if sample:
+                    # 首读是浮点列，重读恢复的整数串不能作为原始文本写法的证据。
+                    values = [int(value) if pd.notna(value) else None for value in original[name]]
+                    frame[name] = pd.Series(values, index=frame.index, dtype=object)
+                else:
+                    frame[name] = original[name]
             elif 'INT' in target_types.get(name, ''):
                 # 只恢复有精度风险或数值已改变的整数字面量，不改同列的小数和指数。
                 restore = [
@@ -866,7 +897,7 @@ def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None,
         if file_type == 'excel':
             # Excel处理逻辑
             df_sample = _read_preserving_large_integers(
-                pd.read_excel, file_path, db_type=db_type,
+                pd.read_excel, file_path, db_type=db_type, sample=True,
                 sheet_name=0 if sheet_name is None else sheet_name,
                 nrows=sample_size + 1  # 读取部分数据
             )
@@ -877,7 +908,7 @@ def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None,
 
             # 使用pandas读取CSV
             df_sample = _read_preserving_large_integers(
-                pd.read_csv, file_path, db_type=db_type,
+                pd.read_csv, file_path, db_type=db_type, sample=True,
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],
