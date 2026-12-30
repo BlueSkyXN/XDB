@@ -555,8 +555,8 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
 
     for i, column_data in enumerate(columns):
         try:
-            # 移除空值
-            non_empty = [x for x in column_data if pd.notna(x) and str(x).strip() != '']
+            # SQLite 按非缺失样本推断。MySQL 沿用含浮点 NaN 的样本，避免混合编号列被误建为 INT。
+            non_empty = [x for x in column_data if (db_type != 'sqlite' or pd.notna(x)) and str(x).strip() != '']
             if not non_empty:
                 # 默认字符串类型
                 column_type = 'TEXT' if db_type == 'sqlite' else 'VARCHAR(255)'

@@ -627,8 +627,37 @@ class XDBRegressionTests(unittest.TestCase):
             self.assertEqual(columns[:3], ["xdb_id", "ID", "Name"])
             self.assertEqual(rows, [(1, 1, "Alice")])
 
-    def test_mysql_keeps_double_for_large_integers_with_gaps(self):
+    def capture_mysql_import(self, source, chunk_size):
         XDB = import_xdb()
+        with patch.object(XDB, "pymysql") as driver, patch.object(XDB, "tqdm"):
+            conn = driver.connect.return_value
+            cursor = conn.cursor.return_value.__enter__.return_value
+            cursor.fetchone.return_value = {"count": 0}
+            cursor.fetchall.return_value = []
+            result = XDB.file_to_database(
+                str(source), "mysql", {}, target_table="dest", max_indices=0,
+                max_workers=1, chunk_size=chunk_size,
+            )
+
+        self.assertTrue(result["success"], result)
+        conn.rollback.assert_not_called()
+        ddl, = [args[0] for args, _ in cursor.execute.call_args_list if "CREATE TABLE" in args[0]]
+        cursor.executemany.assert_called_once()
+        return ddl, cursor.executemany.call_args[0][1]
+
+    def test_mysql_preserves_inference_for_sparse_and_empty_columns(self):
+        for suffix in ("csv", "xlsx"):
+            for values, expected in ((["000134", "AZ5", None], "VARCHAR(100)"), ([None] * 3, "DOUBLE")):
+                with self.subTest(suffix=suffix, expected=expected), tempfile.TemporaryDirectory() as tmp:
+                    source = Path(tmp) / f"source.{suffix}"
+                    rows = list(enumerate(values, start=1))
+                    write_rows(source, [["qty", "token"], *rows])
+                    ddl, params = self.capture_mysql_import(source, chunk_size=99)
+                    self.assertIn("`qty` INT", ddl)
+                    self.assertIn(f"`token` {expected}", ddl)
+                    self.assertEqual(params, rows)
+
+    def test_mysql_keeps_double_for_large_integers_with_gaps(self):
         for suffix in ("csv", "xlsx"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
                 source = Path(tmp) / f"source.{suffix}"
@@ -636,23 +665,10 @@ class XDBRegressionTests(unittest.TestCase):
                     ["qty", "token"], [1, "9007199254740993"], [2, None],
                     [3, "-9007199254740995"], [4, None],
                 ])
-                with patch.object(XDB, "pymysql") as driver, patch.object(XDB, "tqdm"):
-                    conn = driver.connect.return_value
-                    cursor = conn.cursor.return_value.__enter__.return_value
-                    cursor.fetchone.return_value = {"count": 0}
-                    cursor.fetchall.return_value = []
-                    result = XDB.file_to_database(
-                        str(source), "mysql", {}, target_table="dest", max_indices=0,
-                        max_workers=1, chunk_size=2,
-                    )
-
-                self.assertTrue(result["success"], result)
-                ddl, = [args[0] for args, _ in cursor.execute.call_args_list if "CREATE TABLE" in args[0]]
+                ddl, params = self.capture_mysql_import(source, chunk_size=2)
                 self.assertIn("`qty` INT", ddl)
                 self.assertIn("`token` DOUBLE", ddl)
-                conn.rollback.assert_not_called()
-                cursor.executemany.assert_called_once()
-                self.assertEqual(cursor.executemany.call_args[0][1], [
+                self.assertEqual(params, [
                     (1, float("9007199254740993")), (2, None),
                     (3, float("-9007199254740995")), (4, None),
                 ])
