@@ -747,40 +747,12 @@ def get_csv_info(csv_path, csv_props=None):
                     counter += 1
                 cleaned_header.append(col)
 
-            # 估计行数
-            # 先重置文件指针
+            # 分片边界按 CSV 记录计算。带引号的换行属于同一条记录，行宽估算会漏掉文件尾部。
             f.seek(0)
-
-            # 估算总行数
-            file_size = os.path.getsize(csv_path)
-            if file_size > 5*1024*1024:  # 如果文件大于5MB，使用估算方法
-                # 计算前1000行的平均行长度
-                lines_to_check = 1000
-                total_chars = 0
-                line_count = 0
-                for i, line in enumerate(f):
-                    if not line:
-                        continue
-                    total_chars += len(line)
-                    line_count += 1
-                    if i >= lines_to_check-1:
-                        break
-
-                if line_count > 0:
-                    avg_line_length = total_chars / line_count
-                    # 防止除零错误：确保avg_line_length不为0
-                    if avg_line_length > 0:
-                        estimated_rows = int(file_size / avg_line_length)
-                    else:
-                        # 如果平均行长度为0，使用保守估计
-                        estimated_rows = min(1000, max(1, file_size // 100))  # 假设每行至少100字节
-                else:
-                    estimated_rows = 0
-            else:
-                # 小文件直接计数
-                with open(csv_path, 'r', encoding=encoding, errors='replace') as count_f:
-                    line_count = sum(1 for _ in count_f)
-                    estimated_rows = line_count - (1 if has_header else 0)
+            records = csv.reader(f, delimiter=sep, quotechar=quotechar)
+            if has_header:
+                next(records, None)
+            estimated_rows = sum(1 for _ in records)
 
         # 包装返回结果，模拟Excel信息格式
         return {
@@ -964,7 +936,7 @@ def process_chunk(args):
                             except Exception as e:
                                 worker_logger.warning(f"合并单元格处理失败，区域({chunk_min_row},{df_min_col})-({chunk_max_row},{df_max_col}): {e}")
         else:  # CSV文件处理
-            # 使用pandas读取CSV块
+            # 先按记录切块，再统一移除空行，避免跨过空行读到下一个块的数据。
             df_chunk = pd.read_csv(
                 file_path,
                 sep=csv_props['sep'],
@@ -973,8 +945,18 @@ def process_chunk(args):
                 skiprows=skiprows,
                 nrows=nrows,
                 header=None,
+                names=range(len(headers)),
+                skip_blank_lines=False,
                 engine='python'  # 使用python引擎以处理复杂CSV
             )
+            # 首行比表头宽时 pandas 会将前几列用作索引，先还原源列顺序。
+            if not isinstance(df_chunk.index, pd.RangeIndex):
+                df_chunk = df_chunk.reset_index()
+            # 关闭自动跳过空行后，只有空白字符的一行会读成首列字符串。
+            if not df_chunk.empty and pd.api.types.is_string_dtype(df_chunk.dtypes.iloc[0]):
+                blank = df_chunk.iloc[:, 0].map(lambda x: isinstance(x, str) and not x.strip())
+                if blank.any():
+                    df_chunk = df_chunk[~(blank & df_chunk.iloc[:, 1:].isna().all(axis=1))]
 
         # 移除完全为空的行
         df_chunk = df_chunk.dropna(how='all')

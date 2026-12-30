@@ -46,15 +46,65 @@ def write_rows(path, rows):
         wb.close()
 
 
-def import_chunks(source, db_path, *options):
+def import_chunks(source, db_path, *options, chunk_size=2):
     return run_xdb(
         str(source), "--db-type", "sqlite", "--sqlite-path", str(db_path),
-        "--target-table", "dest", "--workers", "2", "--chunk-size", "2", "--quiet",
+        "--target-table", "dest", "--workers", "2", "--chunk-size", str(chunk_size), "--quiet",
         *options,
     )
 
 
 class XDBRegressionTests(unittest.TestCase):
+    def test_csv_chunks_count_quoted_multiline_fields_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            write_rows(source, [["seq", "label"], [1, "a\nb"], [2, "c"], [3, "d"], [4, "e"]])
+            import_chunks(source, db_path)
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute("SELECT seq, label FROM dest ORDER BY id").fetchall()
+            self.assertEqual(rows, [(1, "a b"), (2, "c"), (3, "d"), (4, "e")])
+
+    def test_csv_chunks_skip_blank_records_without_repeating_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            source.write_text("1|'a|b'\n\n\n2|c\n3|d\n   \n4|e\n", encoding="utf-8")
+            import_chunks(
+                source, db_path, "--csv-no-header", "--csv-separator", "|",
+                "--csv-quotechar", "'", "--csv-encoding", "utf-8",
+            )
+            with closing(sqlite3.connect(db_path)) as conn:
+                rows = conn.execute("SELECT Column_1, Column_2 FROM dest ORDER BY id").fetchall()
+            self.assertEqual(rows, [(1, "a|b"), (2, "c"), (3, "d"), (4, "e")])
+
+    def test_csv_chunks_do_not_truncate_short_records_after_a_long_sample(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            long_value = "x" * 5300
+            rows = [[i, long_value if i <= 1000 else "tail"] for i in range(1, 1628)]
+            write_rows(source, [["seq", "label"], *rows])
+            import_chunks(source, db_path, chunk_size=250)
+            with closing(sqlite3.connect(db_path)) as conn:
+                seq = [row[0] for row in conn.execute("SELECT seq FROM dest ORDER BY id")]
+            self.assertEqual(seq, list(range(1, 1628)))
+
+    def test_csv_chunks_roll_back_when_late_record_has_extra_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source.csv"
+            db_path = Path(tmp) / "dest.db"
+            rows = [[i, "ok"] for i in range(1, 105)]
+            write_rows(source, [["seq", "label"], *rows, [105, "bad", "extra"]])
+            with closing(sqlite3.connect(db_path)) as conn:
+                conn.executescript("CREATE TABLE dest(seq INTEGER, label TEXT); INSERT INTO dest VALUES(0, 'seed');")
+
+            with self.assertRaises(subprocess.CalledProcessError) as failure:
+                import_chunks(source, db_path, "--mode", "append", chunk_size=50)
+            self.assertIn("处理块 2 失败", failure.exception.stdout)
+            with closing(sqlite3.connect(db_path)) as conn:
+                self.assertEqual(conn.execute("SELECT * FROM dest").fetchall(), [(0, "seed")])
+
     def test_numeric_chunks_preserve_integer_values_and_order(self):
         for suffix, options in (("csv", ()), ("xlsx", ("--mapping", "Sheet1:amount=amount,seq=seq"))):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
