@@ -45,11 +45,23 @@ try:
 except ImportError:
     pymysql = None
     DictCursor = None
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from abc import ABC, abstractmethod
 import csv
+import codecs
+from io import TextIOBase
+from itertools import islice
 import chardet
 import math
+
+try:
+    from pandas._libs.parsers import STR_NA_VALUES as _EXCEL_NA_STRINGS
+except ImportError:
+    # pandas 未暴露解析器常量时，沿用 read_excel 文档列出的默认缺失标记。
+    _EXCEL_NA_STRINGS = {
+        '', '#N/A', '#N/A N/A', '#NA', '-1.#IND', '-1.#QNAN', '-NaN', '-nan',
+        '1.#IND', '1.#QNAN', '<NA>', 'N/A', 'NA', 'NULL', 'NaN', 'None', 'n/a', 'nan', 'null',
+    }
 
 # SQL安全工具函数
 def validate_sql_identifier(name):
@@ -518,6 +530,36 @@ def is_date_value(value):
 
     return False
 
+def _sqlite_keep_legacy_text(values, counts):
+    """仅保护旧 TEXT 列改用 INTEGER 后会合并的不同原文。"""
+    # 旧版按含 NaN 的样本向下取整。还原被排除的浮点和日期计数，排除旧版的非文本列。
+    threshold = max(1, int(len(values) * 0.95))
+    if counts['integer'] >= threshold:
+        return False
+    missing = [x for x in values if pd.isna(x)]
+    floats = counts['float'] + sum(is_float_value(x) for x in missing)
+    dates = counts['date'] + sum(is_date_value(x) for x in missing)
+    if max(floats, dates, counts['boolean']) >= threshold:
+        return False
+
+    if not any(isinstance(value, str) for value in values):
+        return False
+
+    # 只对候选列的现有样本试写。CAST 会截断非数字后缀，转成 float 又会合并相邻大整数。
+    with closing(sqlite3.connect(':memory:')) as probe:
+        probe.execute("CREATE TABLE sample (original TEXT, narrowed INTEGER, from_text INTEGER)")
+        probe.executemany(
+            "INSERT INTO sample VALUES (?, ?, ?)",
+            ((v, v, isinstance(v, str)) for v in values if isinstance(v, (str, float)) or is_integer_value(v)),
+        )
+        return probe.execute("""
+            SELECT 1 FROM sample
+            WHERE typeof(narrowed) IN ('integer', 'real')
+            GROUP BY narrowed
+            HAVING MAX(from_text) = 1 AND COUNT(DISTINCT original) > 1
+            LIMIT 1
+        """).fetchone() is not None
+
 def detect_column_types(sample_data, headers, db_type='sqlite'):
     """分析样本数据，检测每列的数据类型，根据目标数据库类型返回适当的类型定义"""
     logger = logging.getLogger(__name__)
@@ -543,8 +585,9 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
 
     for i, column_data in enumerate(columns):
         try:
-            # 移除空值
-            non_empty = [x for x in column_data if x is not None and str(x).strip() != '']
+            # SQLite 按非缺失样本推断。MySQL 沿用含浮点 NaN 的样本，避免混合编号列被误建为 INT。
+            original = [x for x in column_data if str(x).strip() != '']
+            non_empty = [x for x in original if pd.notna(x)] if db_type == 'sqlite' else original
             if not non_empty:
                 # 默认字符串类型
                 column_type = 'TEXT' if db_type == 'sqlite' else 'VARCHAR(255)'
@@ -579,11 +622,15 @@ def detect_column_types(sample_data, headers, db_type='sqlite'):
                     if isinstance(x, str) and str_len > 255:
                         type_counters['long_text'] += 1
 
-                # 根据统计结果确定最佳类型（95%一致性阈值）
-                threshold = max(1, int(total_values * 0.95))
+                # SQLite 至少需要 95% 的非空样本一致，向下取整会让两个样本中的一个就达标。
+                # MySQL 保留原有建表规则。
+                required = total_values * 0.95
+                threshold = math.ceil(required) if db_type == 'sqlite' else max(1, int(required))
 
                 if type_counters['integer'] >= threshold:
                     column_type = 'INTEGER' if db_type == 'sqlite' else 'INT'
+                    if db_type == 'sqlite' and _sqlite_keep_legacy_text(original, type_counters):
+                        column_type = 'TEXT'
                 elif type_counters['float'] >= threshold:
                     column_type = 'REAL' if db_type == 'sqlite' else 'DOUBLE'
                 elif type_counters['date'] >= threshold:
@@ -690,7 +737,11 @@ def get_excel_info(excel_path, sheet_name=None):
         logger.error(f"获取Excel信息出错: {str(e)}")
         raise
 
-def get_csv_info(csv_path, csv_props=None):
+def _blank_csv_record(row):
+    # 与 pandas 的空行规则一致，含分隔符的空字段仍属于一条记录。
+    return not row or (len(row) == 1 and not row[0].strip())
+
+def get_csv_info(csv_path, csv_props=None, *, chunk_size=None):
     """获取CSV文件的基本信息"""
     logger = logging.getLogger(__name__)
 
@@ -700,35 +751,30 @@ def get_csv_info(csv_path, csv_props=None):
             csv_props = detect_csv_properties(csv_path)
 
         encoding = csv_props['encoding']
+        if codecs.lookup(encoding).name == 'utf-8':
+            encoding = 'utf-8-sig'
+            csv_props = {**csv_props, 'encoding': encoding}
         sep = csv_props['sep']
         quotechar = csv_props['quotechar']
         has_header = csv_props['has_header']
 
-        # 获取表头和行数估计
-        with open(csv_path, 'r', encoding=encoding, errors='replace') as f:
-            # 使用csv模块读取表头
+        # 用 readline 迭代使 tell() 可用，按完整 CSV 记录确定分片起点。
+        with open(csv_path, 'r', encoding=encoding, newline='') as f:
             reader = csv.reader(
-                f,
+                iter(f.readline, ''),
                 delimiter=sep,
                 quotechar=quotechar,
                 doublequote=True,
                 skipinitialspace=True
             )
+            first_row = next((row for row in reader if not _blank_csv_record(row)), None)
+            if first_row is None:
+                raise ValueError("CSV 文件为空，请检查表头和数据行")
             if has_header:
-                try:
-                    raw_headers = next(reader)
-                except StopIteration:
-                    # 如果文件为空，提供一个默认表头
-                    raw_headers = ["Column_1"]
+                raw_headers = first_row
             else:
-                # 读取第一行数据以获取列数
-                try:
-                    first_row = next(reader)
-                    # 生成默认列名
-                    raw_headers = [f"Column_{i+1}" for i in range(len(first_row))]
-                except StopIteration:
-                    # 如果文件为空，提供一个默认表头
-                    raw_headers = ["Column_1"]
+                raw_headers = [f"Column_{i+1}" for i in range(len(first_row))]
+                f.seek(0)
 
             # 清理表头（SQL安全版）
             cleaned_header = []
@@ -747,40 +793,26 @@ def get_csv_info(csv_path, csv_props=None):
                     counter += 1
                 cleaned_header.append(col)
 
-            # 估计行数
-            # 先重置文件指针
-            f.seek(0)
-
-            # 估算总行数
-            file_size = os.path.getsize(csv_path)
-            if file_size > 5*1024*1024:  # 如果文件大于5MB，使用估算方法
-                # 计算前1000行的平均行长度
-                lines_to_check = 1000
-                total_chars = 0
-                line_count = 0
-                for i, line in enumerate(f):
-                    if not line:
-                        continue
-                    total_chars += len(line)
-                    line_count += 1
-                    if i >= lines_to_check-1:
-                        break
-
-                if line_count > 0:
-                    avg_line_length = total_chars / line_count
-                    # 防止除零错误：确保avg_line_length不为0
-                    if avg_line_length > 0:
-                        estimated_rows = int(file_size / avg_line_length)
-                    else:
-                        # 如果平均行长度为0，使用保守估计
-                        estimated_rows = min(1000, max(1, file_size // 100))  # 假设每行至少100字节
-                else:
-                    estimated_rows = 0
-            else:
-                # 小文件直接计数
-                with open(csv_path, 'r', encoding=encoding, errors='replace') as count_f:
-                    line_count = sum(1 for _ in count_f)
-                    estimated_rows = line_count - (1 if has_header else 0)
+            windows = []
+            offset, start_line, estimated_rows = f.tell(), 0, 0
+            header_lines = reader.line_num if has_header else 0
+            records = csv.reader(iter(f.readline, ''), delimiter=sep, quotechar=quotechar)
+            for row in records:
+                if _blank_csv_record(row):
+                    continue
+                # 在连接数据库前检查整份输入，防止分片首行的多余字段被当作索引。
+                if len(row) > len(raw_headers):
+                    prefix = f"处理块 {estimated_rows // chunk_size} 失败: " if chunk_size else ""
+                    raise ValueError(
+                        f"{prefix}CSV 第 {header_lines + records.line_num} 行有 {len(row)} 个字段，"
+                        f"预期最多 {len(raw_headers)} 个。请检查分隔符和引号。"
+                    )
+                estimated_rows += 1
+                if chunk_size and estimated_rows % chunk_size == 0:
+                    windows.append((offset, records.line_num - start_line))
+                    offset, start_line = f.tell(), records.line_num
+            if chunk_size and estimated_rows % chunk_size:
+                windows.append((offset, records.line_num - start_line))
 
         # 包装返回结果，模拟Excel信息格式
         return {
@@ -789,13 +821,78 @@ def get_csv_info(csv_path, csv_props=None):
             'headers': cleaned_header,
             'raw_headers': raw_headers,
             'estimated_rows': estimated_rows,
+            'chunk_windows': windows,
             'csv_props': csv_props  # 额外返回CSV特有属性
         }
     except Exception as e:
         logger.error(f"获取CSV信息出错: {str(e)}")
         raise
 
-def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None):
+class _CSVLines(TextIOBase):
+    """将文件迭代范围限制在完整记录对应的物理行内，不缓存整块原文。"""
+
+    def __init__(self, stream, count):
+        self.lines = islice(stream, count)
+
+    def readline(self, size=-1):
+        return next(self.lines, '')
+
+def _read_csv_chunk(file_path, *, window, skiprows, nrows, **options):
+    if window is None:
+        return pd.read_csv(file_path, skiprows=skiprows, nrows=nrows, **options)
+    offset, line_count = window
+    with open(file_path, encoding=options['encoding'], newline='') as stream:
+        stream.seek(offset)
+        return pd.read_csv(_CSVLines(stream, line_count), **options)
+
+def _is_sqlite_text_type(kind):
+    return 'INT' not in kind and any(token in kind for token in ('CHAR', 'CLOB', 'TEXT'))
+
+def _read_preserving_large_integers(reader, file_path, *, db_type='sqlite', target_types=None, sample=False, **options):
+    """SQLite 读到可能丢失精度的浮点数时，回查原始整数。"""
+    # 按整数串重读会让 MySQL 把原来的 DOUBLE 列推断为 INT，超出该类型范围的大整数将无法写入。
+    if db_type != 'sqlite':
+        return reader(file_path, **options)
+
+    target_types = target_types or {}
+    # SQLite 文本列按源单元格读取，避免某一块只有数字时丢失前导零或把缺失标记当作正文。
+    text_columns = {name: object for name, kind in target_types.items() if _is_sqlite_text_type(kind)}
+    frame = reader(file_path, dtype=text_columns or None, **options)
+    at_risk = {}
+    for name, column in frame.items():
+        integer_target = 'INT' in target_types.get(name, '')
+        if not pd.api.types.is_float_dtype(column) or not (column.hasnans or integer_target):
+            continue
+        magnitude = column.abs()
+        finite = magnitude < math.inf
+        large = ((magnitude >= 2**53) & finite).any()
+        # 长串前导零也会使整数在首次浮点解析时失真，结果可能远小于 2**53。
+        if large or (integer_target and (finite & column.eq(column.round())).any()):
+            at_risk[name] = large
+
+    if at_risk:
+        original = reader(file_path, dtype={**text_columns, **dict.fromkeys(at_risk, str)}, **options)
+        for name, large in at_risk.items():
+            # 只有原始非空值都是整数时才替换，保留小数和科学计数法的正常推断。
+            if large and all(is_integer_value(value) for value in original[name].dropna()):
+                if sample:
+                    # 首读是浮点列，重读恢复的整数串不能作为原始文本写法的证据。
+                    values = [int(value) if pd.notna(value) else None for value in original[name]]
+                    frame[name] = pd.Series(values, index=frame.index, dtype=object)
+                else:
+                    frame[name] = original[name]
+            elif 'INT' in target_types.get(name, ''):
+                # 只恢复有精度风险或数值已改变的整数字面量，不改同列的小数和指数。
+                restore = [
+                    is_integer_value(raw) and (abs(int(raw)) >= 2**53 or int(raw) != parsed)
+                    for raw, parsed in zip(original[name], frame[name])
+                ]
+                if any(restore):
+                    frame[name] = frame[name].astype(object)
+                    frame.loc[restore, name] = original.loc[restore, name]
+    return frame
+
+def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None, csv_props=None, *, db_type='sqlite'):
     """获取样本数据用于类型检测，支持Excel和CSV"""
     logger = logging.getLogger(__name__)
 
@@ -806,23 +903,19 @@ def get_sample_data(file_path, sheet_name=None, sample_size=100, file_type=None,
 
         if file_type == 'excel':
             # Excel处理逻辑
-            df_sample = pd.read_excel(
-                file_path,
-                sheet_name=sheet_name,
+            df_sample = _read_preserving_large_integers(
+                pd.read_excel, file_path, db_type=db_type, sample=True,
+                sheet_name=0 if sheet_name is None else sheet_name,
                 nrows=sample_size + 1  # 读取部分数据
             )
-            # 确保返回的是DataFrame而不是字典
-            if isinstance(df_sample, dict):
-                # 如果返回字典，取第一个工作表
-                df_sample = list(df_sample.values())[0]
         else:  # CSV文件
             # 如果未提供CSV属性，则进行检测
             if csv_props is None:
                 csv_props = detect_csv_properties(file_path)
 
             # 使用pandas读取CSV
-            df_sample = pd.read_csv(
-                file_path,
+            df_sample = _read_preserving_large_integers(
+                pd.read_csv, file_path, db_type=db_type, sample=True,
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],
@@ -882,8 +975,13 @@ def get_merged_cells_info(file_path, sheet_name, file_type=None):
                     merged_cell_range.max_row,
                     merged_cell_range.max_col
                 )
-                merged_value = ws.cell(row=min_row, column=min_col).value
-                merged_ranges.append((min_row, min_col, max_row, max_col, merged_value))
+                anchor = ws.cell(row=min_row, column=min_col)
+                # 普通读取已将错误单元格和缺失标记转为空，不再用原始字面量覆盖分片。
+                if anchor.data_type == 'e' or anchor.value is None:
+                    continue
+                if isinstance(anchor.value, str) and anchor.value in _EXCEL_NA_STRINGS:
+                    continue
+                merged_ranges.append((min_row, min_col, max_row, max_col, anchor.value))
         finally:
             # 确保资源总是被释放
             if wb is not None:
@@ -899,8 +997,9 @@ def get_merged_cells_info(file_path, sheet_name, file_type=None):
 
 def process_chunk(args):
     """处理单个数据块的函数(用于并行处理)，支持Excel和CSV"""
-    chunk_id, file_path, sheet_name, skiprows, nrows, headers, merged_ranges, file_type, csv_props, transform_rules = args
-    # 注意:这里增加了transform_rules参数!
+    chunk_id, file_path, sheet_name, skiprows, nrows, headers, merged_ranges, file_type, csv_props, transform_rules = args[:10]
+    target_types = args[10] if len(args) > 10 else None
+    db_type = args[11] if len(args) > 11 else 'sqlite'
 
     # 每个进程使用独立的日志记录器（并发安全增强版）
     import threading
@@ -923,8 +1022,9 @@ def process_chunk(args):
     try:
         if file_type == 'excel':
             # Excel文件处理
-            df_chunk = pd.read_excel(
-                file_path,
+            df_chunk = _read_preserving_large_integers(
+                pd.read_excel, file_path,
+                db_type=db_type, target_types=target_types,
                 sheet_name=sheet_name,
                 skiprows=skiprows,
                 nrows=nrows,
@@ -963,23 +1063,37 @@ def process_chunk(args):
                                             df_chunk.iloc[r, c] = cell_value
                             except Exception as e:
                                 worker_logger.warning(f"合并单元格处理失败，区域({chunk_min_row},{df_min_col})-({chunk_max_row},{df_max_col}): {e}")
+
+            # 在字段转换和清理前保留整数原值，避免 pandas 把同列空值和整数合并成浮点数。
+            # 布尔值也是 int 的子类，沿用原有的布尔写入规则。
+            for i, kind in (target_types or {}).items():
+                if i in df_chunk and _is_sqlite_text_type(kind):
+                    integers = df_chunk[i].map(lambda value: type(value) is int)
+                    if integers.any():
+                        df_chunk.loc[integers, i] = df_chunk.loc[integers, i].astype(str)
         else:  # CSV文件处理
-            # 使用pandas读取CSV块
-            df_chunk = pd.read_csv(
-                file_path,
+            # 只解析本块的完整记录，让 pandas 在类型推断前跳过物理空行。
+            df_chunk = _read_preserving_large_integers(
+                _read_csv_chunk, file_path,
+                db_type=db_type, target_types=target_types,
+                window=csv_props.get('window'),
                 sep=csv_props['sep'],
                 encoding=csv_props['encoding'],
                 quotechar=csv_props['quotechar'],
                 skiprows=skiprows,
                 nrows=nrows,
                 header=None,
+                names=range(len(headers)),
                 engine='python'  # 使用python引擎以处理复杂CSV
             )
+            if not isinstance(df_chunk.index, pd.RangeIndex) or len(df_chunk.columns) > len(headers):
+                raise ValueError("CSV 记录的字段数超过预期，请检查分隔符和引号。")
 
         # 移除完全为空的行
         df_chunk = df_chunk.dropna(how='all')
 
         # 优化的数据处理 - 使用pandas向量化操作
+        transformed_headers = set()
         try:
             # 确保DataFrame列数与headers匹配
             if len(df_chunk.columns) > len(headers):
@@ -999,6 +1113,7 @@ def process_chunk(args):
                         df_chunk[header] = df_chunk[header].apply(
                             lambda x: apply_column_transformation(x, transform_rules[header])
                         )
+                        transformed_headers.add(header)
 
             # 向量化字符串清理（仅对字符串列）
             import unicodedata
@@ -1022,15 +1137,21 @@ def process_chunk(args):
             # 处理NaN值 - 使用pandas的优化方法
             df_chunk = df_chunk.where(pd.notnull(df_chunk), None)
 
-            # 处理pandas Timestamp类型转换为字符串
+            # 格式化时间戳，SQLite 还需处理超出有符号 64 位范围的整数。
             for col in df_chunk.columns:
-                if df_chunk[col].dtype.name.startswith('datetime'):
+                if db_type == 'sqlite' and df_chunk[col].dtype.name == 'uint64':
+                    df_chunk[col] = df_chunk[col].map(lambda x: x if is_integer_value(x) else str(x))
+                elif df_chunk[col].dtype.name.startswith('datetime'):
                     df_chunk[col] = df_chunk[col].dt.strftime('%Y-%m-%d %H:%M:%S')
                 elif any(isinstance(val, pd.Timestamp) for val in df_chunk[col].dropna().iloc[:5] if val is not None):
                     df_chunk[col] = df_chunk[col].apply(lambda x: x.strftime('%Y-%m-%d %H:%M:%S') if isinstance(x, pd.Timestamp) else x)
 
-            # 转换为元组列表（最后一步才转换以减少内存使用）
-            processed_data = [tuple(row) for row in df_chunk.values]
+            if db_type == 'sqlite':
+                # 按列保留原生标量，避免整块转成浮点数或让 SQLite 把 NumPy 整数当作二进制。
+                processed_data = list(df_chunk.itertuples(index=False, name=None))
+            else:
+                # PyMySQL 按标量类型选择编码器，沿用原来的整块取值方式。
+                processed_data = [tuple(row) for row in df_chunk.values]
 
             # 显式清理DataFrame内存
             del df_chunk
@@ -1041,11 +1162,12 @@ def process_chunk(args):
             # 回退到原始方法以确保兼容性
             worker_logger.warning(f"向量化处理失败，回退到行级处理: {e}")
             processed_data = []
-            for row in df_chunk.values.tolist():
+            rows = df_chunk.itertuples(index=False, name=None) if db_type == 'sqlite' else df_chunk.values.tolist()
+            for row in rows:
                 processed_row = []
                 for i in range(len(headers)):
                     cell_value = row[i] if i < len(row) else None
-                    if transform_rules and headers[i] in transform_rules:
+                    if transform_rules and headers[i] in transform_rules and headers[i] not in transformed_headers:
                         cell_value = apply_column_transformation(cell_value, transform_rules[headers[i]])
                     if is_nan_or_empty(cell_value):
                         processed_row.append(None)
@@ -1182,8 +1304,11 @@ class SQLiteDatabase(Database):
             self.conn.execute('PRAGMA temp_store = MEMORY')
 
             # 动态设置内存映射大小（更安全的限制）
+            available_memory_text = "未知"
             try:
                 available_memory = psutil.virtual_memory().available
+                if available_memory is not None:
+                    available_memory_text = f"{available_memory / (1024**3):.1f} GB"
                 if available_memory is None or available_memory <= 0:
                     self.logger.warning("无法获取可用内存信息，使用默认内存映射大小")
                     mmap_size = 268435456  # 256MB 默认值
@@ -1200,7 +1325,7 @@ class SQLiteDatabase(Database):
                 self.conn.execute(f'PRAGMA mmap_size = {mmap_size}')
 
             self.logger.info(f"已连接到SQLite数据库: {self.db_path}")
-            self.logger.info(f"已设置内存映射大小: {mmap_size / (1024**3):.1f} GB (可用内存: {available_memory / (1024**3):.1f} GB)")
+            self.logger.info(f"已设置内存映射大小: {mmap_size / (1024**3):.1f} GB (可用内存: {available_memory_text})")
 
             return self.conn
         except Exception as e:
@@ -2021,7 +2146,8 @@ def file_to_database(
             else:
                 csv_props = detect_csv_properties(file_path)
 
-            file_info = get_csv_info(file_path, csv_props)
+            file_info = get_csv_info(file_path, csv_props, chunk_size=chunk_size)
+            csv_props = file_info['csv_props']
             logger.info(f"CSV文件编码: {csv_props['encoding']}, 分隔符: {repr(csv_props['sep'])}")
 
             # CSV文件只有一个工作表
@@ -2149,8 +2275,10 @@ def file_to_database(
 
             # 获取样本数据并检测类型
             if not table_exists:
-                sample_data, _ = get_sample_data(file_path, current_sheet if file_type == 'excel' else None,
-                                              file_type=file_type, csv_props=csv_props)
+                sample_data, _ = get_sample_data(
+                    file_path, current_sheet if file_type == 'excel' else None,
+                    file_type=file_type, csv_props=csv_props, db_type=db_type,
+                )
 
                 if effective_field_mode == 'mapping' and excel_to_db_mapping:
                     # 使用映射创建表
@@ -2177,6 +2305,16 @@ def file_to_database(
 
                     # 创建表结构
                     db.create_table(table_name, headers, column_types, has_pk=False)
+
+            # 按源列位置传递实际 SQLite 目标列类型，兼容追加、重命名和映射过滤。
+            target_types = {}
+            if db_type == 'sqlite':
+                columns = db.get_table_columns(table_name)
+                types_by_name = {name.casefold(): column['type'].upper() for name, column in columns.items()}
+                for i, header in enumerate(headers):
+                    target = excel_to_db_mapping.get(header) if excel_to_db_mapping else header
+                    if target:
+                        target_types[i] = types_by_name.get(target.casefold(), '')
 
             # 获取合并单元格信息（仅Excel文件）
             merged_ranges = []
@@ -2207,8 +2345,11 @@ def file_to_database(
                 if file_type == 'excel' or (file_type == 'csv' and csv_props['has_header']):
                     skiprows += 1  # 额外跳过表头行
 
+                chunk_props = csv_props
+                if file_type == 'csv':
+                    chunk_props = {**csv_props, 'window': file_info['chunk_windows'][chunk_id]}
                 tasks.append((chunk_id, file_path, current_sheet, skiprows, chunk_size,
-                            headers, merged_ranges, file_type, csv_props, transform_rules))
+                            headers, merged_ranges, file_type, chunk_props, transform_rules, target_types, db_type))
 
             processed_rows = 0
 
@@ -2415,7 +2556,7 @@ def parse_inline_mapping(mapping_str):
 
 def apply_column_transformation(excel_value, transform_rule):
     """应用字段转换规则"""
-    if not transform_rule or excel_value is None:
+    if not transform_rule or pd.isna(excel_value):
         return excel_value
 
     # 转换规则示例: 'uppercase', 'lowercase', 'trim', 'prefix:ABC', 'suffix:XYZ', 'replace:old,new'
