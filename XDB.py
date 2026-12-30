@@ -45,7 +45,7 @@ try:
 except ImportError:
     pymysql = None
     DictCursor = None
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from abc import ABC, abstractmethod
 import csv
 import codecs
@@ -531,7 +531,7 @@ def is_date_value(value):
     return False
 
 def _sqlite_keep_legacy_text(values, counts):
-    """仅保护旧 TEXT 列改用 INTEGER 后会合并的不同整数写法。"""
+    """仅保护旧 TEXT 列改用 INTEGER 后会合并的不同原文。"""
     # 旧版按含 NaN 的样本向下取整。还原被排除的浮点和日期计数，排除旧版的非文本列。
     threshold = max(1, int(len(values) * 0.95))
     if counts['integer'] >= threshold:
@@ -542,16 +542,23 @@ def _sqlite_keep_legacy_text(values, counts):
     if max(floats, dates, counts['boolean']) >= threshold:
         return False
 
-    spellings = {}
-    for value in values:
-        if not is_integer_value(value):
-            continue
-        spelling = str(value)
-        if not re.fullmatch(r'[+-]?[0-9]+', spelling.strip()):
-            continue
-        if spellings.setdefault(int(value), spelling) != spelling:
-            return True
-    return False
+    if not any(isinstance(value, str) for value in values):
+        return False
+
+    # 只对候选列的现有样本试写。CAST 会截断非数字后缀，转成 float 又会合并相邻大整数。
+    with closing(sqlite3.connect(':memory:')) as probe:
+        probe.execute("CREATE TABLE sample (original TEXT, narrowed INTEGER, from_text INTEGER)")
+        probe.executemany(
+            "INSERT INTO sample VALUES (?, ?, ?)",
+            ((v, v, isinstance(v, str)) for v in values if isinstance(v, (str, float)) or is_integer_value(v)),
+        )
+        return probe.execute("""
+            SELECT 1 FROM sample
+            WHERE typeof(narrowed) IN ('integer', 'real')
+            GROUP BY narrowed
+            HAVING MAX(from_text) = 1 AND COUNT(DISTINCT original) > 1
+            LIMIT 1
+        """).fetchone() is not None
 
 def detect_column_types(sample_data, headers, db_type='sqlite'):
     """分析样本数据，检测每列的数据类型，根据目标数据库类型返回适当的类型定义"""

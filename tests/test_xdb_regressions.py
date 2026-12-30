@@ -375,6 +375,45 @@ class XDBRegressionTests(unittest.TestCase):
                     self.assertEqual(saved[:2], [("000134", 135), ("134", 134)])
                     self.assertEqual(saved[-3:], [("AZ5", "AZ5"), (None, None), (None, None)])
 
+    def test_sqlite_legacy_text_compares_values_after_integer_affinity(self):
+        # 每列 40 个非空样本，38 个可识别为整数。旧版将两个空值也计入分母。
+        pairs = {
+            "decimal": ("000134", "134.0", "TEXT"),
+            "scientific": ("000134", "1.34e2", "TEXT"),
+            "fraction": ("000134", "134.25", "INTEGER"),
+            "different": ("000134", "1.341e2", "INTEGER"),
+            "literal": ("000134", "134x", "INTEGER"),
+            "adjacent": ("9007199254740993", "9007199254740992.0", "INTEGER"),
+            "rounded": ("9007199254740992", "9007199254740993.0", "TEXT"),
+        }
+        for suffix in ("csv", "xlsx"):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
+                source = Path(tmp) / f"source.{suffix}"
+                db_path = Path(tmp) / "dest.db"
+                columns = [
+                    [first, *map(str, range(301, 338)), "AZ5", last, None, None]
+                    for first, last, _ in pairs.values()
+                ]
+                rows = [[*pairs, "tag"]]
+                rows.extend([*row, f"r{i}"] for i, row in enumerate(zip(*columns)))
+                write_rows(source, rows)
+                import_chunks(source, db_path, chunk_size=99)
+                with closing(sqlite3.connect(db_path)) as conn:
+                    conn.row_factory = sqlite3.Row
+                    types = {col[1]: col[2] for col in conn.execute("PRAGMA table_info(dest)")}
+                    saved = conn.execute("SELECT * FROM dest ORDER BY id").fetchall()
+                self.assertEqual(len(saved), 42)
+                for name, (first, last, expected) in pairs.items():
+                    with self.subTest(column=name):
+                        self.assertEqual(types[name], expected)
+                        if expected == "TEXT":
+                            self.assertEqual((saved[0][name], saved[39][name]), (first, last))
+                        else:
+                            self.assertNotEqual(saved[0][name], saved[39][name])
+                self.assertEqual((saved[39]["fraction"], saved[39]["different"]), (134.25, 134.1))
+                self.assertEqual(saved[39]["literal"], "134x")
+                self.assertEqual((saved[0]["adjacent"], saved[39]["adjacent"]), (9007199254740993, 9007199254740992))
+
     def test_sqlite_keeps_numeric_samples_without_legacy_text_loss(self):
         for suffix in ("csv", "xlsx"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
